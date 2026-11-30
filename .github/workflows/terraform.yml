@@ -51,6 +51,15 @@ on:
         description: "Deploy key for private Terraform modules. Required when `private_modules` is true."
         required: false
 
+# A newer commit on a pull request supersedes this run, so cancel it instead of
+# finishing work nobody will look at. Every other event gets a group of its own
+# (the run id), so pushes to main and their deploys never cancel or queue behind
+# each other. The inputs keep separate calls from one caller run apart, and the
+# prefix keeps the group from matching a caller's own, which would deadlock.
+concurrency:
+  group: terraform-${{ github.workflow }}-${{ inputs.working_directory }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   terraform:
     name: "Terraform"
