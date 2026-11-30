@@ -50,6 +50,12 @@ let r;
 r = await run('A', () => ({ runs: self, checks: selfChecks }));
 expect('A nothing else -> pass after settle, notice', r.failed === null && r.notices.length === 1 && r.elapsed >= 60 && r.elapsed < 120 && !r.raw.includes('re-run'), r);
 
+r = await run('A2', () => ({ runs: self, checks: selfChecks }), { SETTLE_SECONDS: '15' });
+expect('A2 settling polls every 5 s, not every poll_seconds', r.failed === null && r.polls === 4 && r.elapsed === 15, r);
+
+r = await run('A3', (p) => ({ runs: self, checks: [...selfChecks, ...(p >= 2 ? [cr(30, 'late', 555, p < 9 ? 'queued' : 'completed', p < 9 ? null : 'success', { app: { id: 8329 } })] : [])] }), { SETTLE_SECONDS: '15' });
+expect('A3 a check appearing mid-settle is waited for at poll_seconds', r.failed === null && r.table.length === 2 && r.elapsed === 10 + 7 * 30 + 15, r);
+
 r = await run('B', (p) => ({ runs: [...self, wrun(5, 1, 50, p < 3 ? { status: 'in_progress', conclusion: null } : {})], checks: [...selfChecks, cr(10, 'build / build', 50, p < 3 ? 'in_progress' : 'completed', p < 3 ? null : 'success')] }));
 expect('B waits for running check then passes', r.failed === null && r.polls >= 5 && r.elapsed >= 150, r);
 
