@@ -31,6 +31,15 @@ on:
       hb_github_packages_read_only_token:
         required: true
 
+# A newer commit on a pull request supersedes this run, so cancel it instead of
+# finishing work nobody will look at. Every other event gets a group of its own
+# (the run id), so pushes to main and their deploys never cancel or queue behind
+# each other. The inputs keep separate calls from one caller run apart, and the
+# prefix keeps the group from matching a caller's own, which would deadlock.
+concurrency:
+  group: glue-${{ github.workflow }}-${{ inputs.stage }}-${{ inputs.api_dir }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build:
     name: 'Build & Deploy Service'
@@ -246,4 +255,4 @@ jobs:
       - name: Warn that the environment was not updated
         if: cancelled() && steps.deploy.outcome != 'success'
         run: |
-          echo "::error title=Deploy did not complete::${{ inputs.stage }} still runs the previous code. This job was cancelled (timeout_minutes is ${{ inputs.timeout_minutes }}) before Deploy finished, so nothing was deployed. Re-run it before verifying anything."
+          echo "::error title=Deploy did not complete::${{ inputs.stage }} still runs the previous code. This job was cancelled before Deploy finished (by timeout_minutes, ${{ inputs.timeout_minutes }}, or by a newer commit on the pull request), so nothing was deployed. Unless a newer run deployed, re-run it before verifying anything."
