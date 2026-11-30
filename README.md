@@ -169,7 +169,7 @@ jobs:
 
 The check to require in the ruleset is **`tests-passed / tests-passed`** (GitHub Actions). Keep the caller's job id `tests-passed`, or the name changes.
 
-- The result is final once nothing has been running or appeared for `settle_seconds` (default 60), so a PR with nothing else to run passes in about a minute.
+- The result is final once nothing has been running or appeared for `settle_seconds` (default 15), so the gate finishes about 30 s after the last other check. While checks run it polls every `poll_seconds` (default 30), which stays inside the repository's GitHub API budget when several PRs wait at once.
 - After `timeout_minutes` (default 45) it fails and names what is still running.
 - GitHub sometimes leaves a finished job's check run "in progress" for good. Once its workflow run has completed, a check run with a recorded conclusion and completion time counts by that conclusion, whatever its status says, and the summary marks it "(GitHub still reports in_progress)".
 - Only the newest run of each check counts, so a re-run that passes replaces the failure. For a job that is per workflow and event. A check run that a job posts through the API, such as a test report, counts by its name alone: GitHub files it in whichever workflow's check suite it picks, the gate's own included. So give each test report its own title; two with the same title count as one, the newest.

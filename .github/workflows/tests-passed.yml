@@ -41,9 +41,9 @@ on:
         description: "Seconds nothing may be running or appear before the result is final, so checks that start late are seen"
         type: number
         required: false
-        default: 60
+        default: 15
       poll_seconds:
-        description: "Seconds between polls of the checks API"
+        description: "Seconds between polls of the checks API while something is running; while settling it polls every 5 s, or this if less"
         type: number
         required: false
         default: 30
@@ -92,6 +92,11 @@ jobs:
             const sha = process.env.SHA;
             const pollSeconds = Math.max(Number(process.env.POLL_SECONDS), 1);
             const settleMs = Math.max(Number(process.env.SETTLE_SECONDS), 0) * 1000;
+            // Every poll costs about three requests from the repo's GITHUB_TOKEN
+            // budget of 1,000 an hour, which concurrent gates share: at a 10 s
+            // poll, backoffice's busiest hour in Nov 2026 would have needed
+            // ~1,800. Settling takes only a few polls, so those come fast.
+            const settlePollSeconds = Math.min(pollSeconds, 5);
             // The job itself is killed at timeout_minutes; stop early enough to say why.
             const deadline = Date.now() + Math.max(Number(process.env.TIMEOUT_MINUTES) * 60 - 90, 30) * 1000;
             const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -284,7 +289,7 @@ jobs:
                 timedOut = pending.length > 0;
                 break;
               }
-              await sleep(Math.min(pollSeconds * 1000, Math.max(deadline - Date.now(), 0)));
+              await sleep(Math.min((pending.length === 0 ? settlePollSeconds : pollSeconds) * 1000, Math.max(deadline - Date.now(), 0)));
             }
 
             const order = { fail: 0, pending: 1, pass: 2, ignored: 3 };
