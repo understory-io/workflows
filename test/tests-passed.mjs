@@ -303,26 +303,28 @@ expect("U11 an ignored report doesn't explain the failure of the run whose suite
 // is the older run, run 6 (suite 60) the newer one.
 const jobs = (suite, first, spec) => Object.entries(spec).map(([name, c], i) => cr(first + i, name, suite, c ? 'completed' : 'in_progress', c));
 const engine = (c, extra = {}) => ({ docs: 'success', 'build / build': c, 'build / binary': c, 'build / image': c, 'build / publish': c, ...extra });
-const passed = jobs(50, 10, engine('success'));
+// The surviving run's jobs took over the group, so their check runs come
+// after the cancelled ones (both recordings), whatever the run ids.
+const passed = jobs(50, 40, engine('success'));
 const lostBuild = jobs(60, 30, engine('cancelled'));
 const hasCancelled = (t) => t.slice(1).some((row) => /cancelled/.test(row[1]));
 
-r = await run('V1', () => ({ runs: [...self, wrun(5, 1, 50), wrun(6, 1, 60, { conclusion: 'cancelled' })], checks: [...selfChecks, ...passed, ...lostBuild, posted(40, GO, 50, 'success')] }));
+r = await run('V1', () => ({ runs: [...self, wrun(5, 1, 50), wrun(6, 1, 60, { conclusion: 'cancelled' })], checks: [...selfChecks, ...passed, ...lostBuild, posted(60, GO, 50, 'success')] }));
 expect('V1 a cancelled run with the higher id is superseded by the lower-id run that passed (opportunities#644)', r.failed === null && r.table.length === 7 && !hasCancelled(r.table), r);
 
 r = await run('V2', (p) => ({
   runs: [...self, wrun(5, 1, 50, p < 2 ? { status: 'queued', conclusion: null } : p < 4 ? { status: 'in_progress', conclusion: null } : {}), wrun(6, 1, 60, { conclusion: 'cancelled' })],
-  checks: [...selfChecks, ...lostBuild, ...(p < 2 ? [] : p < 4 ? jobs(50, 10, { docs: 'success', 'build / build': null }) : passed)],
+  checks: [...selfChecks, ...lostBuild, ...(p < 2 ? [] : p < 4 ? jobs(50, 40, { docs: 'success', 'build / build': null }) : passed)],
 }));
 expect('V2 while the lower-id run is queued or running, the gate waits for it, then passes', r.failed === null && r.polls >= 6 && r.elapsed >= 4 * 30 && !hasCancelled(r.table), r);
 
 r = await run('V2b', (p) => ({
   runs: [...self, wrun(5, 1, 50, p < 3 ? { status: 'in_progress', conclusion: null } : { conclusion: 'failure' }), wrun(6, 1, 60, { conclusion: 'cancelled' })],
-  checks: [...selfChecks, ...lostBuild, ...(p < 3 ? jobs(50, 10, { docs: 'success', 'build / build': null }) : jobs(50, 10, engine('skipped', { 'build / build': 'failure', 'build / binary': 'success' })))],
+  checks: [...selfChecks, ...lostBuild, ...(p < 3 ? jobs(50, 40, { docs: 'success', 'build / build': null }) : jobs(50, 40, engine('skipped', { 'build / build': 'failure', 'build / binary': 'success' })))],
 }));
 expect("V2b the lower-id run's own failure counts once it finishes", /^1 of 5 checks did not pass: wf1 \/ build \/ build \(failure\)\./.test(r.failed ?? '') && r.polls >= 4, r);
 
-r = await run('V3', () => ({ runs: [...self, wrun(5, 1, 50, { conclusion: 'cancelled' }), wrun(6, 1, 60, { conclusion: 'cancelled' })], checks: [...selfChecks, ...jobs(50, 10, engine('cancelled')), ...lostBuild] }));
+r = await run('V3', () => ({ runs: [...self, wrun(5, 1, 50, { conclusion: 'cancelled' }), wrun(6, 1, 60, { conclusion: 'cancelled' })], checks: [...selfChecks, ...jobs(50, 40, engine('cancelled')), ...lostBuild] }));
 expect('V3 when every run of the workflow and event was cancelled, the cancelled jobs fail the gate', /^4 of 5 checks did not pass: wf1 \/ build \/ binary \(cancelled\)/.test(r.failed ?? ''), r);
 
 r = await run('V4', () => ({ runs: [...self, wrun(6, 1, 60, { conclusion: 'cancelled' })], checks: [...selfChecks, ...lostBuild] }));
@@ -350,6 +352,12 @@ expect('V10 a run of another event never supersedes', /^4 of \d+ checks did not 
 
 r = await run('V11', () => ({ runs: [...self, wrun(5, 1, 50), wrun(6, 1, 60, { run_attempt: 2, conclusion: 'failure' })], checks: [...selfChecks, ...passed, ...jobs(60, 30, { 'build / build': 'cancelled' }), cr(35, 'build / build', 60, 'completed', 'failure')] }));
 expect('V11 a re-run that replaced a cancelled job with a failure fails the gate', /^1 of \d+ checks did not pass: wf1 \/ build \/ build \(failure\)\./.test(r.failed ?? ''), r);
+
+r = await run('V12', () => ({ runs: [...self, wrun(5, 1, 50), wrun(6, 1, 60, { conclusion: 'cancelled' })], checks: [...selfChecks, ...jobs(50, 10, engine('success')), ...lostBuild] }));
+expect('V12 jobs of the newer run cancelled after the older run had passed them (by hand, a timeout) still fail the gate', /^4 of 5 checks did not pass: wf1 \/ build \/ binary \(cancelled\)/.test(r.failed ?? ''), r);
+
+r = await run('V13', () => ({ runs: [...self, wrun(5, 1, 50, { conclusion: 'failure' }), wrun(6, 1, 60, { conclusion: 'cancelled' })], checks: [...selfChecks, ...jobs(50, 10, { test: 'failure', 'deploy-preview': 'skipped' }), ...jobs(60, 30, { test: 'success', 'deploy-preview': 'cancelled' })] }), { IGNORE: 'deploy-preview' });
+expect("V13 an ignored cancelled job supersedes nothing: the newer run's pass still replaces the older failure", r.failed === null, r);
 
 r = await run('S', (p) =>({ runs: [...self, wrun(5, 1, 50, p < 3 ? { run_attempt: 2, status: 'queued', conclusion: null } : { run_attempt: 2 })], checks: [...selfChecks, cr(10, 'build / build', 50, 'completed', 'failure'), cr(12, 'build / build', 50, p < 3 ? 'queued' : 'completed', p < 3 ? null : 'success')] }));
 expect('S gate re-run while a check re-run is queued waits for it', r.failed === null && r.polls >= 5, r);

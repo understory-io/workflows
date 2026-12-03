@@ -5,7 +5,8 @@ name: tests-passed
 # "Expected" forever, so this gate runs on every PR and waits for whatever
 # else reports on the head commit instead: green when all of it passed, was
 # neutral or skipped; red when anything failed, was cancelled, timed out or
-# needs action.
+# needs action. A job cancelled because another run of its workflow took
+# over doesn't count (see snapshot()).
 #
 # GitHub Copilot code review doesn't count unless `count_copilot_review`: it
 # is an advisory review, not a test, and its run failed on every PR it
@@ -173,16 +174,21 @@ jobs:
               // survives, which counts and is waited for in its place. A
               // survivor has no cancelled job, or two runs that both had one
               // could hide each other's real failure. A cancelled job drops out
-              // only where a survivor runs a job of that name, so a job no
-              // other run has still fails the gate, as does a cancelled job
-              // when every run was cancelled.
+              // only where a survivor's job of that name came after it, as the
+              // job that took over its group does: a job cancelled by hand or by
+              // a timeout after the other run had passed still fails the gate,
+              // as does one no other run has, and every cancelled job when all
+              // runs were cancelled. Ignored jobs never make a run lose, and a
+              // run's own cancelled conclusion counts only when no cancelled job
+              // explains it (the run was cancelled before it had jobs).
               const isCancelled = (m) => m.run !== undefined && finished(m.cr, m.run) && m.cr.conclusion === 'cancelled';
               const replaced = (m) => (m.run.run_attempt ?? 2) > 1 && checks.some((o) => o.run?.id === m.run.id && o.cr.name === m.cr.name && o.cr.id > m.cr.id);
-              const lost = new Set(checks.filter((m) => isCancelled(m) && !replaced(m)).map((m) => m.run.id));
-              const survives = (run) => !lost.has(run.id) && !(run.status === 'completed' && run.conclusion === 'cancelled');
+              const lost = new Set(checks.filter((m) => isCancelled(m) && !replaced(m) && !ignored(m.cr.name, `${m.run.name} / ${m.cr.name}`)).map((m) => m.run.id));
+              const explained = new Set(checks.filter(isCancelled).map((m) => m.run.id));
+              const survives = (run) => !lost.has(run.id) && !(run.status === 'completed' && run.conclusion === 'cancelled' && !explained.has(run.id));
               const sameWorkflow = (a, b) => a.workflow_id === b.workflow_id && a.event === b.event;
               const superseded = new Set(runs.filter((run) => run.workflow_id !== self.workflow_id && !survives(run) && runs.some((o) => sameWorkflow(o, run) && survives(o))).map((run) => run.id));
-              const dropped = (m) => superseded.has(m.run?.id) && isCancelled(m) && checks.some((o) => o.run && sameWorkflow(o.run, m.run) && survives(o.run) && o.cr.name === m.cr.name);
+              const dropped = (m) => superseded.has(m.run?.id) && isCancelled(m) && checks.some((o) => o.run && sameWorkflow(o.run, m.run) && survives(o.run) && o.cr.name === m.cr.name && o.cr.id > m.cr.id);
 
               // A workflow can run more than once on a commit: on push and on
               // pull_request, or again for another PR event. As in GitHub's own
