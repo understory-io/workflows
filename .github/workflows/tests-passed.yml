@@ -147,6 +147,42 @@ jobs:
               // gate would wait for itself until it timed out.
               const ownJob = (cr) => /(?:^| \/ )tests-passed$/.test(cr.name);
               const isSelf = (cr, run) => (run?.workflow_id === self.workflow_id || cr.check_suite?.id === self.check_suite_id) && (!posted(cr) || ownJob(cr));
+              // GitHub can leave a finished job's check run at in_progress for
+              // good, its conclusion and completed_at written and its workflow
+              // run completed (storefront check run 140264796184, Nov 2026). A
+              // completed run has no job left, so the conclusion stands. While
+              // the run goes on, a job that needs the stuck one may not exist
+              // yet. Other apps and posted check runs may be updated again,
+              // and the suite's run says nothing about them, so they wait on
+              // status.
+              const finished = (cr, run) => cr.status === 'completed' || (run?.status === 'completed' && cr.conclusion != null && cr.completed_at != null);
+
+              const checks = [];
+              for (const cr of checkRuns) {
+                const suiteRun = runBySuite.get(cr.check_suite?.id);
+                if (isSelf(cr, suiteRun)) continue;
+                checks.push({ cr, run: posted(cr) ? undefined : suiteRun, suiteRun });
+              }
+
+              // A workflow can run twice for one PR event on a commit: a native
+              // stacked PR is opened and then added to a stack, or restacked.
+              // The shared build workflows put such runs in one concurrency
+              // group (workflows#129), so whichever reaches it last cancels the
+              // other's jobs, whatever their run ids (opportunities#644 and
+              // #611, Dec 2026). The run that lost is superseded by one that
+              // survives, which counts and is waited for in its place. A
+              // survivor has no cancelled job, or two runs that both had one
+              // could hide each other's real failure. A cancelled job drops out
+              // only where a survivor runs a job of that name, so a job no
+              // other run has still fails the gate, as does a cancelled job
+              // when every run was cancelled.
+              const isCancelled = (m) => m.run !== undefined && finished(m.cr, m.run) && m.cr.conclusion === 'cancelled';
+              const replaced = (m) => (m.run.run_attempt ?? 2) > 1 && checks.some((o) => o.run?.id === m.run.id && o.cr.name === m.cr.name && o.cr.id > m.cr.id);
+              const lost = new Set(checks.filter((m) => isCancelled(m) && !replaced(m)).map((m) => m.run.id));
+              const survives = (run) => !lost.has(run.id) && !(run.status === 'completed' && run.conclusion === 'cancelled');
+              const sameWorkflow = (a, b) => a.workflow_id === b.workflow_id && a.event === b.event;
+              const superseded = new Set(runs.filter((run) => run.workflow_id !== self.workflow_id && !survives(run) && runs.some((o) => sameWorkflow(o, run) && survives(o))).map((run) => run.id));
+              const dropped = (m) => superseded.has(m.run?.id) && isCancelled(m) && checks.some((o) => o.run && sameWorkflow(o.run, m.run) && survives(o.run) && o.cr.name === m.cr.name);
 
               // A workflow can run more than once on a commit: on push and on
               // pull_request, or again for another PR event. As in GitHub's own
@@ -156,13 +192,11 @@ jobs:
               // counts per app and name, whichever suite it landed in, so a
               // passing re-run replaces an older failure.
               const groups = new Map();
-              for (const cr of checkRuns) {
-                const suiteRun = runBySuite.get(cr.check_suite?.id);
-                if (isSelf(cr, suiteRun)) continue;
-                const run = posted(cr) ? undefined : suiteRun;
-                const key = run ? `wf:${run.workflow_id}:${run.event}:${cr.name}` : `app:${cr.app?.id}:${cr.name}`;
+              for (const m of checks) {
+                if (dropped(m)) continue;
+                const key = m.run ? `wf:${m.run.workflow_id}:${m.run.event}:${m.cr.name}` : `app:${m.cr.app?.id}:${m.cr.name}`;
                 if (!groups.has(key)) groups.set(key, []);
-                groups.get(key).push({ cr, run, suiteRun });
+                groups.get(key).push(m);
               }
               const kept = [];
               for (const members of groups.values()) {
@@ -180,15 +214,7 @@ jobs:
               const runsWithFailures = new Set();
               for (const { cr, run, suiteRun } of kept) {
                 const name = run ? `${run.name} / ${cr.name}` : cr.name;
-                // GitHub can leave a finished job's check run at in_progress for
-                // good, its conclusion and completed_at written and its workflow
-                // run completed (storefront check run 140264796184, Nov 2026). A
-                // completed run has no job left, so the conclusion stands. While
-                // the run goes on, a job that needs the stuck one may not exist
-                // yet. Other apps and posted check runs may be updated again,
-                // and the suite's run says nothing about them, so they wait on
-                // status.
-                const done = cr.status === 'completed' || (run?.status === 'completed' && cr.conclusion != null && cr.completed_at != null);
+                const done = finished(cr, run);
                 // Only check runs linked as the Copilot run's own jobs: anything
                 // else filed in its suite is another job's, and counts.
                 const copilot = isCopilotReview(run) && (cr.html_url ?? '').includes(`/actions/runs/${run.id}/job/`);
@@ -210,7 +236,7 @@ jobs:
               // without a failed check still failed.
               const newestRun = new Map();
               for (const run of runs) {
-                if (run.workflow_id === self.workflow_id) continue;
+                if (run.workflow_id === self.workflow_id || superseded.has(run.id)) continue;
                 const key = `${run.workflow_id}:${run.event}`;
                 if (!newestRun.has(key) || newestRun.get(key).id < run.id) newestRun.set(key, run);
               }
