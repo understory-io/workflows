@@ -171,16 +171,12 @@ jobs:
               // group (workflows#129), so whichever reaches it last cancels the
               // other's jobs, whatever their run ids (opportunities#644 and
               // #611, Dec 2026). The run that lost is superseded by one that
-              // survives, which counts and is waited for in its place. A
-              // survivor has no cancelled job, or two runs that both had one
-              // could hide each other's real failure. A cancelled job drops out
-              // only where a survivor's job of that name came after it, as the
-              // job that took over its group does: a job cancelled by hand or by
-              // a timeout after the other run had passed still fails the gate,
-              // as does one no other run has, and every cancelled job when all
-              // runs were cancelled. Ignored jobs never make a run lose, and a
-              // run's own cancelled conclusion counts only when no cancelled job
-              // explains it (the run was cancelled before it had jobs).
+              // survives, whose jobs count in its place and which is waited for
+              // until it completes. A survivor has no cancelled job, or two runs
+              // that both had one could hide each other's real failure. Ignored
+              // jobs never make a run lose, and a run's own cancelled conclusion
+              // counts only when no cancelled job explains it (the run was
+              // cancelled before it had jobs).
               const isCancelled = (m) => m.run !== undefined && finished(m.cr, m.run) && m.cr.conclusion === 'cancelled';
               const replaced = (m) => (m.run.run_attempt ?? 2) > 1 && checks.some((o) => o.run?.id === m.run.id && o.cr.name === m.cr.name && o.cr.id > m.cr.id);
               const lost = new Set(checks.filter((m) => isCancelled(m) && !replaced(m) && !ignored(m.cr.name, `${m.run.name} / ${m.cr.name}`)).map((m) => m.run.id));
@@ -188,7 +184,14 @@ jobs:
               const survives = (run) => !lost.has(run.id) && !(run.status === 'completed' && run.conclusion === 'cancelled' && !explained.has(run.id));
               const sameWorkflow = (a, b) => a.workflow_id === b.workflow_id && a.event === b.event;
               const superseded = new Set(runs.filter((run) => run.workflow_id !== self.workflow_id && !survives(run) && runs.some((o) => sameWorkflow(o, run) && survives(o))).map((run) => run.id));
-              const dropped = (m) => superseded.has(m.run?.id) && isCancelled(m) && checks.some((o) => o.run && sameWorkflow(o.run, m.run) && survives(o.run) && o.cr.name === m.cr.name && o.cr.id > m.cr.id);
+              // The job that takes over a concurrency group is created after
+              // the one it cancels and can only start once that one has ended
+              // (both recordings: started 6 s and 20 s after the cancel; its
+              // creation can come first). A job cancelled by hand or by a
+              // timeout while the other run's job of its name ran, or after it
+              // passed, has no such successor.
+              const at = (s) => (s ? Date.parse(s) : NaN);
+              const takesOver = (o, m) => o.cr.id > m.cr.id && at(o.cr.started_at) >= at(m.cr.completed_at);
 
               // A workflow can run more than once on a commit: on push and on
               // pull_request, or again for another PR event. As in GitHub's own
@@ -199,20 +202,35 @@ jobs:
               // passing re-run replaces an older failure.
               const groups = new Map();
               for (const m of checks) {
-                if (dropped(m)) continue;
                 const key = m.run ? `wf:${m.run.workflow_id}:${m.run.event}:${m.cr.name}` : `app:${m.cr.app?.id}:${m.cr.name}`;
                 if (!groups.has(key)) groups.set(key, []);
                 groups.get(key).push(m);
               }
-              const kept = [];
-              for (const members of groups.values()) {
+              const newest = (members) => {
                 const top = Math.max(...members.map((m) => m.run?.id ?? 0));
                 const latest = members.filter((m) => (m.run?.id ?? 0) === top);
                 // A re-run attempt adds a newer check run of the same name, which
                 // replaces the old one. In a first attempt, two jobs may share a
                 // name, and both count.
                 const rerun = (latest[0].run?.run_attempt ?? 2) > 1;
-                kept.push(...(rerun ? [latest.reduce((a, b) => (a.cr.id > b.cr.id ? a : b))] : latest));
+                return rerun ? [latest.reduce((a, b) => (a.cr.id > b.cr.id ? a : b))] : latest;
+              };
+              const kept = [];
+              for (const members of groups.values()) {
+                const top = newest(members);
+                const live = members.filter((m) => !superseded.has(m.run?.id));
+                if (!superseded.has(top[0].run?.id) || live.length === 0) {
+                  kept.push(...top);
+                  continue;
+                }
+                // The newest job of this name is a superseded run's, but a
+                // survivor has jobs of the name too: those count, the one that
+                // took over a cancelled job if any, else its newest. The
+                // superseded job still adds what only it can tell: that it is
+                // running, a failure, or a cancel no survivor's job took over.
+                const takers = live.filter((o) => top.some((m) => isCancelled(m) && takesOver(o, m)));
+                kept.push(...newest(takers.length ? takers : live));
+                kept.push(...top.filter((m) => !finished(m.cr, m.run) || (isCancelled(m) ? !live.some((o) => takesOver(o, m)) : !PASS.has(m.cr.conclusion))));
               }
 
               const rows = [];
@@ -239,7 +257,9 @@ jobs:
               // The newest run of each workflow and event also counts on its
               // own. One with no jobs yet is still starting; one that ended with
               // none never started (a broken workflow file); one that failed
-              // without a failed check still failed.
+              // without a failed check still failed. One that stands in for a
+              // superseded run is waited for until it completes: that run's
+              // finished jobs can fill names whose job it hasn't created yet.
               const newestRun = new Map();
               for (const run of runs) {
                 if (run.workflow_id === self.workflow_id || superseded.has(run.id)) continue;
@@ -250,7 +270,8 @@ jobs:
                 // Status only: a re-run reuses the run, and a run has no
                 // completed_at to confirm a conclusion with.
                 const done = run.status === 'completed';
-                if (done ? PASS.has(run.conclusion) || runsWithFailures.has(run.id) : runsWithChecks.has(run.id)) continue;
+                const standsIn = runs.some((o) => superseded.has(o.id) && sameWorkflow(o, run));
+                if (done ? PASS.has(run.conclusion) || runsWithFailures.has(run.id) : runsWithChecks.has(run.id) && !standsIn) continue;
                 const name = `${run.name} (workflow)`;
                 rows.push({
                   id: `run:${run.id}`,
