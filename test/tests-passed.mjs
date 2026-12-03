@@ -431,6 +431,26 @@ expect('V26 a split race over two concurrency groups stays red (accepted)', /did
 r = await run('V27', () => ({ runs: [...self, wrun(5, 1, 50, { conclusion: 'cancelled' }), wrun(6, 1, 60)], checks: [...selfChecks, ...jobs(50, 30, engine('cancelled', { docs: 'failure' })), ...jobs(60, 40, engine('success'), 10)] }));
 expect("V27 a newer survivor's pass still replaces an older superseded run's failure, as on main", r.failed === null, r);
 
+r = await run('V28', () => ({
+  runs: [...self, wrun(5, 1, 50, { status: 'waiting', conclusion: null }), wrun(6, 1, 60, { conclusion: 'cancelled' })],
+  checks: [...selfChecks, timed(30, 'build', 60, 'cancelled', 0), timed(31, 'deploy-dev', 60, 'skipped', 1), timed(40, 'build', 50, 'success', 5, 60), cr(41, 'deploy-dev', 50, 'waiting', null)],
+}), { IGNORE: 'deploy-dev', TIMEOUT_MINUTES: '10' });
+expect("V28 a survivor's ignored job waiting for an approval isn't waited for", r.failed === null && r.elapsed < 120, r);
+r = await run('V28b', (p) => ({
+  runs: [...self, wrun(5, 1, 50, running(p, 80)), wrun(6, 1, 60, { conclusion: 'cancelled' })],
+  checks: [...selfChecks, timed(30, 'build', 60, 'cancelled', 0), timed(31, 'e2e', 60, 'skipped', 1), timed(40, 'build', 50, 'success', 5, 60), timed(45, 'e2e', 50, p < 80 ? null : 'failure', 61, 2400)],
+}), { IGNORE: 'e2e' });
+expect("V28b nor is a survivor's ignored long job", r.failed === null && r.elapsed < 120, r);
+
+r = await run('V29', () => ({ runs: [...self, wrun(5, 1, 50), wrun(6, 1, 60, { conclusion: 'cancelled' })], checks: [...selfChecks, timed(10, 'lint', 50, 'failure', 0, 3), timed(30, 'lint', 60, 'cancelled', 5, 10), timed(41, 'lint', 50, 'success', 20, 30)] }));
+expect("V29 every job of a name in the run that took over counts, not only the one that did", /^1 of 2 checks did not pass: wf1 \/ lint \(failure\)\./.test(r.failed ?? ''), r);
+
+// Without a concurrency group: a job cancelled by hand or by its timeout before
+// the other run's job of its name started looks like a takeover, and the later
+// result stands, as for a re-run.
+r = await run('V30', () => ({ runs: [...self, wrun(5, 1, 50), wrun(6, 1, 60, { conclusion: 'cancelled' })], checks: [...selfChecks, timed(30, 'e2e', 60, 'cancelled', 0, 600), timed(40, 'e2e', 50, 'success', 601, 700)] }));
+expect('V30 a cancel before the other run\'s job of its name started is taken over by it', r.failed === null, r);
+
 r = await run('S', (p) =>({ runs: [...self, wrun(5, 1, 50, p < 3 ? { run_attempt: 2, status: 'queued', conclusion: null } : { run_attempt: 2 })], checks: [...selfChecks, cr(10, 'build / build', 50, 'completed', 'failure'), cr(12, 'build / build', 50, p < 3 ? 'queued' : 'completed', p < 3 ? null : 'success')] }));
 expect('S gate re-run while a check re-run is queued waits for it', r.failed === null && r.polls >= 5, r);
 
