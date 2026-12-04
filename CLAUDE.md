@@ -222,6 +222,7 @@ dash0/
   - `app_name` (required): artifact name, e.g. "bookings-core"
   - `app_dir` (required): path to the app, e.g. "apps/bookings-core"
   - `localstack_image` (optional, default: `localstack/localstack`): allows pinning a specific version
+  - `moving_tags` (optional, default `true`): `false` skips the publish job, so only the `<sha>` tag the image job pushed exists. For repos Forest deploys (`image-tag: ${{ github.sha }}`), which then need neither `repo-data` nor `image_tag_prefix`; without a prefix the moving tags would be bare `latest`/`<run>`. Combined with `aws_function_name` it fails, since that deploy reads `<prefix>latest`. The 40 callers on `@main` (2026-12-04) don't pass it and keep the old behaviour.
 - **Key Secret**: `go_private_modules_pat`
 - **What it does**: checkout → Setup Go (`go-version-file` from the app's own go.mod, ahead of mise so mise's `go:`-backend tool resolution never runs against the runner's older baked-in Go) → private Go module config → Mise install → Go cache restore → `go mod download -x` → LocalStack cache/load → `mise local:up` → `mise test` (output teed into the `test-report` action, title `Go tests (<app_name>)`, artifact `go-test-results-<app_name>`) → `mise build` → artifact upload → Go cache save (main only)
 - **Cache key fix**: uses `hashFiles(format('{0}/go.mod', inputs.app_dir))` to correctly hash the subdirectory go.mod (nested `${{ }}` inside `hashFiles()` is not evaluated by GitHub Actions)

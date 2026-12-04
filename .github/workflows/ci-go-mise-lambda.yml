@@ -46,6 +46,16 @@ on:
         required: false
         type: string
         default: ""
+      moving_tags:
+        description: >-
+          Add the <prefix>latest and <prefix><run> tags after the tests pass. Set
+          false for a repo Forest deploys: Forest releases the image by its commit
+          sha, so the moving tags (and repo-data's prefix) serve nothing, and
+          without a prefix they would be bare `latest` tags. Needs
+          aws_function_name empty, because that deploy reads <prefix>latest.
+        required: false
+        type: boolean
+        default: true
       architecture:
         description: "Lambda architecture for the image: arm64 or x86_64"
         required: false
@@ -369,7 +379,7 @@ jobs:
   # Runs once both the tests and the image are done: tags the tested image the way
   # lambda-ecr does, which is a manifest copy rather than a rebuild, and deploys it.
   publish:
-    if: inputs.ecr_repository_name != ''
+    if: inputs.ecr_repository_name != '' && (inputs.moving_tags || inputs.aws_function_name != '')
     needs: [build, image]
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -378,6 +388,12 @@ jobs:
       # deploy to the same dev function. Only the top PR holds the whole stack.
       STACK_TOP: ${{ github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size }}
     steps:
+      - name: Refuse a deploy without the tag it reads
+        if: ${{ !inputs.moving_tags }}
+        run: |
+          echo "::error::moving_tags: false cannot be combined with aws_function_name: the deploy reads <prefix>latest. Leave aws_function_name empty when Forest deploys the function."
+          exit 1
+
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v6
         with:
