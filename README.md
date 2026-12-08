@@ -176,8 +176,28 @@ The check to require in the ruleset is **`tests-passed / tests-passed`** (GitHub
 - The result is fixed once the gate finishes: after re-running a check, re-run `tests-passed` too, in either direction. The gate waits for a re-run whose jobs are queued or running, so you can re-run it right after the check. When a check fails, the gate's summary says this.
 - GitHub Copilot code review doesn't count: it is an advisory review, and its run failed on every PR it reviewed in Nov 2026. Set `count_copilot_review: true` to count it. Other `dynamic` runs, such as CodeQL default setup and Dependabot, still count.
 - `ignore` lines also match as regular expressions against the whole name, so `.` matches any character; a bare job name such as `build` ignores it in every workflow. A test report is ignored by its own name only. A deploy job that waits for an environment approval belongs here, or the gate times out.
-- A PR can edit its own copy of this file. When it becomes required, protect `.github/workflows/tests-passed.yml` with CODEOWNERS.
+- A PR can edit its own copy of this file. How to protect it is being decided; until then, read a PR that touches `.github/workflows/tests-passed.yml` closely.
 - Dependabot's read-only token is enough; the gate only reads.
+
+#### Required by the org ruleset
+
+The org ruleset **default branch: tests-passed** requires `tests-passed / tests-passed` on the default branch of every repo in `tests_passed_repos` in [`github-org-rulesets.tf`](https://github.com/understory-io/infrastructure-shared/blob/main/github-org-rulesets.tf) in `infrastructure-shared`. That list is the source of truth for which repos are gated; change it with a PR there.
+
+- **Direct pushes to the default branch are rejected** in those repos. Every change goes through a PR, and a PR can't merge until the gate is green.
+- **Break-glass:** only an organization admin can bypass the ruleset, and only by merging a PR; the bypass is set to `pull_request`, so an admin can't push either. Use it for a GitHub Actions outage, not for a red gate you disagree with.
+- **The gate is red:** read its job summary, which lists every check and its result. Fix or re-run the failed check, then re-run `tests-passed` too, because its result is fixed once it finishes.
+- **The gate is stuck pending:** re-run `tests-passed`. If it keeps waiting, the summary names what is still running; a deploy job behind an environment approval belongs in `ignore`.
+- **The gate is red because of a cancelled check that has a green twin:** when a workflow runs twice on one commit (a PR added to a stack, or restacked), the shared build workflows cancel one run's jobs, and the gate can count the cancelled run instead of the one that passed. Re-run the cancelled workflow and then the gate; that usually clears it. [workflows#130](https://github.com/understory-io/workflows/pull/130) fixes this and is still open.
+
+#### Onboard a repo
+
+A new repo is only protected once all of these are done, in this order:
+
+1. Add the caller above as `.github/workflows/tests-passed.yml` and merge it to the default branch. Keep the job id `tests-passed`.
+2. Pass the Dash0 secrets to every shared Go workflow the repo calls, so each test is also sent to Dash0. In `ci-go-mise-lambda`: `dash0_otlp_endpoint: ${{ secrets.DASH0_OTLP_ENDPOINT_GRPC }}` and `dash0_otlp_headers: ${{ secrets.DASH0_OTLP_HEADERS }}`; `ci-go-library-mise` takes `dash0-otlp-endpoint` and `dash0-otlp-headers`. A workflow that calls the `test-report` action directly passes the same two values as `otlp-endpoint` and `otlp-headers`. Reusable workflows never see the caller's secrets, so they have to be passed explicitly.
+3. Give each `test-report` a unique `title`, for example `Tests (storefront)`: the gate counts a posted check by its name, so two reports with one title count as one.
+4. Add the repo to `tests_passed_repos` in `infrastructure-shared` once the caller is on the default branch. Before that nothing reports the check, so every PR in the repo would wait forever.
+5. Open a PR in the repo and check that `tests-passed / tests-passed` appears and goes green.
 
 ### 🤖 `ai-review`: an adversarial AI reader for every PR
 
