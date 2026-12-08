@@ -187,17 +187,23 @@ The org ruleset **default branch: tests-passed** requires `tests-passed / tests-
 - **Break-glass:** only an organization admin can bypass the ruleset, and only by merging a PR; the bypass is set to `pull_request`, so an admin can't push either. Use it for a GitHub Actions outage, not for a red gate you disagree with.
 - **The gate is red:** read its job summary, which lists every check and its result. Fix or re-run the failed check, then re-run `tests-passed` too, because its result is fixed once it finishes.
 - **The gate is stuck pending:** re-run `tests-passed`. If it keeps waiting, the summary names what is still running; a deploy job behind an environment approval belongs in `ignore`.
-- **The gate is red because of a cancelled check that has a green twin:** when a workflow runs twice on one commit (a PR added to a stack, or restacked), the shared build workflows cancel one run's jobs, and the gate can count the cancelled run instead of the one that passed. Re-run the cancelled workflow and then the gate; that usually clears it. [workflows#130](https://github.com/understory-io/workflows/pull/130) fixes this and is still open.
+- **The gate is red because of a cancelled check that has a green twin:** when a workflow runs twice on one commit (a PR added to a stack, or restacked), the shared build workflows cancel one run's jobs through their concurrency group, and the gate can count the cancelled run instead of the one that passed. Wait for the surviving run to finish, then push a new commit to the PR (an empty one works): fresh runs have no twin. [workflows#130](https://github.com/understory-io/workflows/pull/130) fixes the cause.
+- **Gated repos can't be renamed:** the ruleset protects their names. A rename starts with a PR in `infrastructure-shared`.
 
 #### Onboard a repo
 
-A new repo is only protected once all of these are done, in this order:
+A repo is inside the gate once steps 1, 4 and 5 are done. Do 2 and 3 with step 1, so its tests show up in Dash0 from the first PR.
 
 1. Add the caller above as `.github/workflows/tests-passed.yml` and merge it to the default branch. Keep the job id `tests-passed`.
-2. Pass the Dash0 secrets to every shared Go workflow the repo calls, so each test is also sent to Dash0. In `ci-go-mise-lambda`: `dash0_otlp_endpoint: ${{ secrets.DASH0_OTLP_ENDPOINT_GRPC }}` and `dash0_otlp_headers: ${{ secrets.DASH0_OTLP_HEADERS }}`; `ci-go-library-mise` takes `dash0-otlp-endpoint` and `dash0-otlp-headers`. A workflow that calls the `test-report` action directly passes the same two values as `otlp-endpoint` and `otlp-headers`. Reusable workflows never see the caller's secrets, so they have to be passed explicitly.
-3. Give each `test-report` a unique `title`, for example `Tests (storefront)`: the gate counts a posted check by its name, so two reports with one title count as one.
+2. Pass the Dash0 secrets, which the shared workflows take as optional, so each test is also sent to Dash0:
+   - `ci-go-mise-lambda`, under `secrets:` of the calling job: `dash0_otlp_endpoint: ${{ secrets.DASH0_OTLP_ENDPOINT_GRPC }}` and `dash0_otlp_headers: ${{ secrets.DASH0_OTLP_HEADERS }}`.
+   - `ci-go-library-mise`, under `secrets:`: `dash0-otlp-endpoint` and `dash0-otlp-headers`, with the same values.
+   - The `test-report` action, under `with:`: `otlp-endpoint` and `otlp-headers`, with the same values.
+
+   Reusable workflows never see the caller's secrets, so they have to be passed explicitly.
+3. Give each test report its own title. The Go workflows choose theirs, `Go tests (<app_name>)` for `ci-go-mise-lambda` and `Go tests` for `ci-go-library-mise`, so keep `app_name` unique in the repo. A caller of the `test-report` action sets `title` itself, for example `Tests (storefront)`. The gate counts a posted check by its name, so two reports with one title count as one.
 4. Add the repo to `tests_passed_repos` in `infrastructure-shared` once the caller is on the default branch. Before that nothing reports the check, so every PR in the repo would wait forever.
-5. Open a PR in the repo and check that `tests-passed / tests-passed` appears and goes green.
+5. Open a PR in the repo and check that `tests-passed / tests-passed` appears and goes green. A PR that was open before step 1 has no gate until it gets a new commit.
 
 ### 🤖 `ai-review`: an adversarial AI reader for every PR
 
