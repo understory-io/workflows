@@ -48,6 +48,11 @@ assert.match(junit, /<failure message="Expected values to be strictly equal:" ty
 assert.match(junit, /at Context\.&lt;anonymous&gt; \(test\/orders\.js:8:12\)/);
 assert.doesNotMatch(junit, new RegExp(fixture.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
 
+// root=<dir> names the files relative to it instead of the working directory.
+const rooted = path.join(path.dirname(output), 'rooted.xml');
+run('--reporter', reporter, '--reporter-option', `output=${rooted}`, '--reporter-option', `root=${path.resolve('test')}`);
+assert.match(fs.readFileSync(rooted, 'utf8'), /classname="fixtures\/mocha\/test\/orders.ts"/);
+
 // No output option: the console is unchanged and nothing is written.
 const none = run('--reporter', reporter);
 assert.equal(timeless(none.stdout), timeless(plain.stdout));

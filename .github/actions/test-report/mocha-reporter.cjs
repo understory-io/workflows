@@ -7,7 +7,9 @@
 //   mocha --reporter <path>/mocha-reporter.cjs --reporter-option output=<file>
 //
 // Each test file gets a suite, and each test's class is that file relative to
-// the directory mocha runs in, as vitest's JUnit has it. A failing hook counts
+// the directory mocha runs in, as vitest's JUnit has it, or to `root=<dir>`
+// when the report should find the file from somewhere else (the repository
+// root, when the JUnit is kept outside the project). A failing hook counts
 // as a failed test. The file is written when the run ends; a run that never
 // starts (a spec that doesn't load) writes none, and the report says so.
 //
@@ -50,18 +52,18 @@ function xml(text) {
 
 // Mocha runs compiled JavaScript next to its TypeScript, so name the source
 // a person edits when there is one.
-function sourceFile(file) {
+function sourceFile(file, root) {
   if (!file) return '(no file)';
   const ts = file.replace(/\.(c|m)?js$/, '.$1ts');
   const shown = ts !== file && fs.existsSync(ts) ? ts : file;
-  return path.relative(process.cwd(), shown).split(path.sep).join('/');
+  return path.relative(root, shown).split(path.sep).join('/');
 }
 
 // The report links a failure to its line when the stack names the test file
 // the way the class does, relative to where mocha ran.
-function relative(stack) {
-  const cwd = process.cwd() + path.sep;
-  return stack.split(`file://${cwd}`).join('').split(cwd).join('');
+function relative(stack, root) {
+  const prefix = root + path.sep;
+  return stack.split(`file://${prefix}`).join('').split(prefix).join('');
 }
 
 function fileOf(runnable) {
@@ -79,6 +81,7 @@ class SpecAndJUnit extends Spec {
     super(runner, options);
     const reporterOptions = options.reporterOption || options.reporterOptions || {};
     const output = reporterOptions.output || process.env.MOCHA_JUNIT_OUTPUT;
+    const root = path.resolve(reporterOptions.root || process.cwd());
     if (!output) {
       console.warn('mocha-reporter: no output file (--reporter-option output=<file>), so no JUnit is written');
       return;
@@ -86,23 +89,32 @@ class SpecAndJUnit extends Spec {
     // Keyed by test so a test that fails after passing (a second done(), an
     // error once it finished) is counted once, as failed.
     const cases = new Map();
+    // The reporter runs inside mocha's event emit, where a throw would change
+    // mocha's exit code, so a problem here only costs the report.
+    const guarded = (fn) => (...args) => {
+      try {
+        fn(...args);
+      } catch (e) {
+        console.warn(`mocha-reporter: ${e && e.message}`);
+      }
+    };
     const record = (runnable, status, err) => {
       cases.set(runnable, {
-        file: sourceFile(fileOf(runnable)),
+        file: sourceFile(fileOf(runnable), root),
         name: titleOf(runnable),
         secs: (runnable.duration || 0) / 1000,
         status,
         err,
       });
     };
-    runner.on(EVENT_TEST_PASS, (test) => record(test, 'passed'));
-    runner.on(EVENT_TEST_PENDING, (test) => record(test, 'skipped'));
-    runner.on(EVENT_TEST_FAIL, (runnable, err) => record(runnable, 'failed', err));
-    runner.once(EVENT_RUN_END, () => write(output, [...cases.values()]));
+    runner.on(EVENT_TEST_PASS, guarded((test) => record(test, 'passed')));
+    runner.on(EVENT_TEST_PENDING, guarded((test) => record(test, 'skipped')));
+    runner.on(EVENT_TEST_FAIL, guarded((runnable, err) => record(runnable, 'failed', err)));
+    runner.once(EVENT_RUN_END, guarded(() => write(output, [...cases.values()], root)));
   }
 }
 
-function write(output, cases) {
+function write(output, cases, root) {
   const files = new Map();
   for (const c of cases) {
     if (!files.has(c.file)) files.set(c.file, []);
@@ -124,8 +136,8 @@ function write(output, cases) {
         lines.push(`${open}>`, '      <skipped/>', '    </testcase>');
       } else {
         const err = c.err || {};
-        const message = err.message || String(err);
-        const detail = relative(err.stack && err.stack.includes(message) ? err.stack : `${message}\n${err.stack || ''}`);
+        const message = String(err.message || err);
+        const detail = relative(err.stack && err.stack.includes(message) ? err.stack : `${message}\n${err.stack || ''}`, root);
         lines.push(
           `${open}>`,
           `      <failure message="${xml(message.split('\n')[0])}" type="${xml(err.name || 'Error')}">${xml(detail)}</failure>`,

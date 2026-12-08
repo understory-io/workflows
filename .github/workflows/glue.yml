@@ -223,11 +223,13 @@ jobs:
       # The reporter for the test report comes from this workflow's own commit,
       # like the report action below, so a caller gets the pair it pinned. It
       # sits outside ./checkout, so mocha never sees it, and if the checkout
-      # fails the tests run as they did before, with no report.
+      # fails the tests run as they did before, with no report. It runs after an
+      # earlier step failed too, so the report can say the tests never ran.
       - name: Checkout the test-report action
         id: report-action
-        if: ${{ inputs.stage != 'production' }}
+        if: ${{ !cancelled() && inputs.stage != 'production' }}
         continue-on-error: true
+        timeout-minutes: 3
         uses: actions/checkout@v6
         with:
           repository: ${{ job.workflow_repository || 'understory-io/workflows' }}
@@ -250,10 +252,14 @@ jobs:
           cd ./checkout${{ inputs.api_dir }}
           [ -f test/env.${{ inputs.stage }}.txt ] && mv test/env.${{ inputs.stage }}.txt test/env.txt
           if [ -f "$REPORTER" ]; then
-            mocha --reporter "$REPORTER" --reporter-option "output=$JUNIT"
+            mocha --reporter "$REPORTER" --reporter-option "output=$JUNIT" --reporter-option "root=$GITHUB_WORKSPACE"
           else
             mocha
           fi
+
+      - name: Warn that there is no test report
+        if: ${{ !cancelled() && inputs.stage != 'production' && steps.report-action.outcome != 'success' }}
+        run: echo "::warning::The test-report action could not be checked out, so this run has no test report."
 
       # Reporting never decides the build: it continues on error, and also runs
       # when the tests failed or never ran, so the PR comment never shows an
@@ -262,6 +268,7 @@ jobs:
       - name: Report test results
         if: ${{ !cancelled() && inputs.stage != 'production' && steps.report-action.outcome == 'success' }}
         continue-on-error: true
+        timeout-minutes: 3
         uses: ./.understory-workflows/.github/actions/test-report
         with:
           junit-path: ${{ runner.temp }}/mocha-junit/junit.xml
