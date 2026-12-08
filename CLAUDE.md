@@ -106,6 +106,8 @@ dash0/
 
 **Counting**: Go subtests count, their parents don't, unless the parent failed on its own. Output that go-junit-report can't attribute (gotestsum's own formats leave the package empty) gives no report rather than wrong numbers. Without `go test -v` only failed tests are listed, and the summary says so.
 
+**Duration**: the counts line (job summary, check run title and summary, PR comment) ends with the total time, `12 tests passed in 3.4s.` It is the sum of the JUnit suites' `time` (leaf suites only, so a nesting parent isn't counted twice), which go-junit-report and vitest record. If any suite lacks one, or they add up to 0, it is the sum of the counted cases' times, which overstates a parallel run. With no time recorded at all the line has none. Test: `test/test_report.py`, run by `test-report-selftest.yml` with `test_otlp.py`.
+
 **Never fails the build**: it ignores test failures. A 403 on the check or the comment (Dependabot, or a caller that narrowed `permissions:`) becomes a note in the summary, and the failures are annotated through log commands instead (masked, at most 10). Callers still put `continue-on-error: true` on the step.
 
 **Used by**: `ci-go-mise-lambda.yml` and `ci-go-library-mise.yml`, which tee `mise test` into `$RUNNER_TEMP/go-test.log` and pass it as `go-test-log`. They check the action out from `job.workflow_repository@job.workflow_sha` into `.understory-workflows/` (like terraform.yml's semgrep rules) rather than `uses: …@main`: callers get the action that matches the workflow they pinned, and a failed checkout fails one `continue-on-error` step instead of the job's setup. The report steps run on `!cancelled()`, also when the tests never ran, so the comment can say so.

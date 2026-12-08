@@ -162,14 +162,15 @@ def junit_location(case, junit_file):
 
 def read_results(paths, module_dir):
     """Returns the cases, the number of suites that passed without listing a
-    test, and why the results can't be used, if they can't."""
+    test, why the results can't be used if they can't, and the suites' own
+    total time, or 0 when a suite doesn't record one."""
     module = ""
     if module_dir:
         try:
             module = module_path(module_dir)
         except (OSError, StopIteration) as err:
             warn(f"no Go module in {module_dir}, so failures get no line: {err}")
-    cases, quiet = [], 0
+    cases, quiet, suite_secs, timed = [], 0, 0.0, True
     for path in paths:
         try:
             tree = ET.parse(path)
@@ -177,6 +178,11 @@ def read_results(paths, module_dir):
             warn(f"skipping {path}, which is not readable JUnit: {err}")
             continue
         for suite in tree.iter("testsuite"):
+            # A parent suite's time already holds its nested suites'.
+            if suite.find("testsuite") is None:
+                if suite.get("time") is None:
+                    timed = False
+                suite_secs += seconds(suite.get("time"))
             # go-junit-report leaves a panic's stack, and all output of a run
             # without -v, in the package's output rather than the test's.
             suite_output = "\n".join((suite.findtext("system-out") or "").splitlines()[-OUTPUT_LINES:])
@@ -204,8 +210,8 @@ def read_results(paths, module_dir):
         return [], 0, (
             "the test output isn't in a format the reporter reads (gotestsum's `--format github-actions`, "
             "for example). Go tests are read from plain `go test -v` output"
-        )
-    return cases, quiet, ""
+        ), 0.0
+    return cases, quiet, "", suite_secs if timed else 0.0
 
 
 def counted(cases):
@@ -249,13 +255,14 @@ def failed_table(failed, link):
     return "\n".join(rows)
 
 
-def counts_line(tests, failed, skipped, no_passing):
+def counts_line(tests, failed, skipped, no_passing, secs=0.0):
+    took = f" in {duration(secs)}" if secs > 0 else ""
     if no_passing:
-        text = f"{failed} test{'s' if failed != 1 else ''} failed. Passing tests aren't listed: Go lists them only with `go test -v`."
+        text = f"{failed} test{'s' if failed != 1 else ''} failed{took}. Passing tests aren't listed: Go lists them only with `go test -v`."
     elif failed:
-        text = f"{failed} of {tests} tests failed."
+        text = f"{failed} of {tests} tests failed{took}."
     else:
-        text = f"{tests} tests passed."
+        text = f"{tests} tests passed{took}."
     if skipped:
         text += f" {skipped} skipped."
     return text
@@ -369,14 +376,14 @@ def fence(text):
     return "`" * max(3, longest + 1)
 
 
-def summary(outcome, tests, cases, failed, skipped, no_passing, problem, notes):
+def summary(outcome, tests, cases, failed, skipped, no_passing, problem, notes, secs):
     icon, verb = outcome_headline(outcome)
     out = [f"### {icon} {TITLE}\n", f"The test step {verb}."]
     if problem:
         out.append(f" There is no test report: {problem}.")
     out.append("\n\n")
     if tests:
-        out.append(counts_line(tests, len(failed), skipped, no_passing) + "\n\n")
+        out.append(counts_line(tests, len(failed), skipped, no_passing, secs) + "\n\n")
     out.extend(f"> {note}\n\n" for note in notes)
     size = sum(len(part.encode()) for part in out)
     shown = 0
@@ -426,7 +433,7 @@ def main():
         if not paths:
             problem = "no JUnit files were found"
 
-    cases, quiet, unreadable = read_results(paths, env("GO_MODULE_DIR", "")) if paths else ([], 0, "")
+    cases, quiet, unreadable, suite_secs = read_results(paths, env("GO_MODULE_DIR", "")) if paths else ([], 0, "", 0.0)
     problem = problem or unreadable
     # A `/` in a JUnit name is only a subtest separator for Go.
     leaves = counted(cases) if env("GO_TEST_LOG") else cases
@@ -434,6 +441,8 @@ def main():
     skipped = sum(1 for c in leaves if c.status == "skipped")
     passed = sum(1 for c in leaves if c.status == "passed")
     tests = len(leaves)
+    # Cases overlap when a runner runs them in parallel, so a runner's own suite time wins.
+    total_secs = suite_secs or sum(c.secs for c in leaves)
     no_passing = bool(failed) and not passed and quiet > 0
     notes = []
     if not problem and not tests and outcome != "failure":
@@ -464,7 +473,7 @@ def main():
 
     api = Api(env("TOKEN", ""))
     pr = env("PR", "")
-    text = counts_line(tests, len(failed), skipped, no_passing)
+    text = counts_line(tests, len(failed), skipped, no_passing, total_secs)
     if problem:
         body = published_body(f"The test step {outcome_headline(outcome)[1]}. There is no test report: {problem}.", outcome)
     else:
@@ -487,7 +496,7 @@ def main():
                 notes.append("This job's token can't write PR comments (Dependabot, or the caller narrowed `permissions:`), so there is no PR comment.")
 
     with open(env("GITHUB_STEP_SUMMARY", os.devnull), "a", encoding="utf-8") as out:
-        out.write(summary(outcome, tests, leaves, failed, skipped, no_passing, problem, notes))
+        out.write(summary(outcome, tests, leaves, failed, skipped, no_passing, problem, notes, total_secs))
 
 if __name__ == "__main__":
     sys.exit(main())
