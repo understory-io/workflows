@@ -30,6 +30,12 @@ on:
         required: true
       hb_github_packages_read_only_token:
         required: true
+      # Optional: with both, the test report also sends each test to Dash0.
+      # Callers pass secrets.DASH0_OTLP_ENDPOINT_GRPC and secrets.DASH0_OTLP_HEADERS.
+      dash0_otlp_endpoint:
+        required: false
+      dash0_otlp_headers:
+        required: false
 
 # A newer commit on a pull request supersedes this run, so cancel it instead of
 # finishing work nobody will look at. Every other event gets a group of its own
@@ -214,15 +220,56 @@ jobs:
           #node ${{ github.workspace }}/checkout${{ inputs.api_dir }}/node_modules/@riddance/env/bin/prepare.js
           #node ${{ github.workspace }}/checkout${{ inputs.api_dir }}/node_modules/@riddance/env/bin/install.js ${{ github.workspace }}/checkout${{ inputs.api_dir }}
 
+      # The reporter for the test report comes from this workflow's own commit,
+      # like the report action below, so a caller gets the pair it pinned. It
+      # sits outside ./checkout, so mocha never sees it, and if the checkout
+      # fails the tests run as they did before, with no report.
+      - name: Checkout the test-report action
+        id: report-action
+        if: ${{ inputs.stage != 'production' }}
+        continue-on-error: true
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ job.workflow_repository || 'understory-io/workflows' }}
+          ref: ${{ job.workflow_sha || 'main' }}
+          path: .understory-workflows
+          sparse-checkout: .github/actions/test-report
+          persist-credentials: false
+
+      # The reporter keeps mocha's spec output and exit code and also writes
+      # JUnit. A --reporter on the command line wins over one in a .mocharc.
       - name: Test
+        id: test
         if: ${{ inputs.stage != 'production' }}
         env:
           stage: ${{ inputs.stage }}
           CI: true
+          REPORTER: ${{ github.workspace }}/.understory-workflows/.github/actions/test-report/mocha-reporter.cjs
+          JUNIT: ${{ runner.temp }}/mocha-junit/junit.xml
         run: |
           cd ./checkout${{ inputs.api_dir }}
           [ -f test/env.${{ inputs.stage }}.txt ] && mv test/env.${{ inputs.stage }}.txt test/env.txt
-          mocha
+          if [ -f "$REPORTER" ]; then
+            mocha --reporter "$REPORTER" --reporter-option "output=$JUNIT"
+          else
+            mocha
+          fi
+
+      # Reporting never decides the build: it continues on error, and also runs
+      # when the tests failed or never ran, so the PR comment never shows an
+      # older commit's result as this one's. Not on production: main runs no
+      # tests.
+      - name: Report test results
+        if: ${{ !cancelled() && inputs.stage != 'production' && steps.report-action.outcome == 'success' }}
+        continue-on-error: true
+        uses: ./.understory-workflows/.github/actions/test-report
+        with:
+          junit-path: ${{ runner.temp }}/mocha-junit/junit.xml
+          test-outcome: ${{ steps.test.outcome }}
+          title: Tests (${{ github.event.repository.name }})
+          artifact-name: mocha-test-results
+          otlp-endpoint: ${{ secrets.dash0_otlp_endpoint }}
+          otlp-headers: ${{ secrets.dash0_otlp_headers }}
 
       # Deploy stages the service under TMPDIR and runs its own production npm install
       # there. Keeping that node_modules turns a two-minute install into a reconcile.

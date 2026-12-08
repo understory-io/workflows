@@ -2,7 +2,8 @@ name: "test-report self-test"
 
 # Runs report.py and otlp.py against a local OTLP server, and the action itself
 # as a caller would, so a change can't quietly stop the Dash0 export or leak
-# test output or the headers into it.
+# test output or the headers into it. Runs mocha-reporter.cjs under the mocha
+# versions glue.yml's callers use and reports its JUnit.
 
 on:
   pull_request:
@@ -75,3 +76,42 @@ jobs:
           assert "expected 1" not in json.dumps(request["body"]), "test output was sent"
           print("ok:", len(tests), "test spans")
           PY
+
+  mocha:
+    name: "Mocha reporter"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+
+      # 10.4.0 is glue.yml's global mocha; 12.0.3 is what callers on eslint 10
+      # (24 of 25, Dec 2026) bring themselves.
+      - name: Run the reporter under each mocha
+        run: |
+          for version in 10.4.0 12.0.3; do
+            dir="$RUNNER_TEMP/mocha-$version"
+            npm install --prefix "$dir" --no-save --no-audit --no-fund "mocha@$version" > /dev/null
+            node test/mocha-reporter.mjs "$dir" "$RUNNER_TEMP/mocha-$version.xml"
+          done
+
+      - name: Report the JUnit
+        id: report
+        uses: ./.github/actions/test-report
+        with:
+          junit-path: ${{ runner.temp }}/mocha-12.0.3.xml
+          title: test-report self-test (mocha)
+          artifact-name: selftest-mocha-results
+          test-outcome: failure
+
+      - name: Check the report counted each case
+        env:
+          TESTS: ${{ steps.report.outputs.tests }}
+          FAILED: ${{ steps.report.outputs.failed }}
+        run: |
+          [ "$TESTS" = 5 ] && [ "$FAILED" = 2 ] || { echo "::error::expected 5 tests and 2 failed, got $TESTS and $FAILED"; exit 1; }
