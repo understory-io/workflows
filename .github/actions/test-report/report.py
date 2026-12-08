@@ -12,6 +12,7 @@ failed step. Settings come from the environment that action.yml sets.
 import glob
 import html
 import json
+import math
 import os
 import re
 import subprocess
@@ -56,17 +57,30 @@ class Case:
 
 def seconds(value):
     try:
-        return float(value or 0)
+        secs = float(value or 0)
     except ValueError:
         return 0.0
+    # Not-a-number and infinite times would crash duration().
+    return secs if math.isfinite(secs) and secs >= 0 else 0.0
 
 
 def duration(secs):
-    if secs < 1:
+    # Round before choosing the unit, or 59.96 reads "60.0s" and 119.7 "1m 60s".
+    if secs < 0.9995:
         return f"{secs * 1000:.0f}ms"
-    if secs < 60:
+    if secs < 59.95:
         return f"{secs:.1f}s"
-    return f"{int(secs // 60)}m {secs % 60:.0f}s"
+    minutes, rest = divmod(round(secs), 60)
+    return f"{minutes}m {rest}s"
+
+
+def recorded_time(element):
+    """The time a suite records for itself, or None when it has none a total can use."""
+    try:
+        value = float(element.get("time"))
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) and value >= 0 else None
 
 
 def oneline(text):
@@ -163,7 +177,7 @@ def junit_location(case, junit_file):
 def read_results(paths, module_dir):
     """Returns the cases, the number of suites that passed without listing a
     test, why the results can't be used if they can't, and the suites' own
-    total time, or 0 when a suite doesn't record one."""
+    total time, or 0 when a file doesn't record one."""
     module = ""
     if module_dir:
         try:
@@ -177,12 +191,24 @@ def read_results(paths, module_dir):
         except (ET.ParseError, OSError) as err:
             warn(f"skipping {path}, which is not readable JUnit: {err}")
             continue
+        # A runner that times the whole run (vitest) knows better than the sum of its suites.
+        file_secs = recorded_time(tree.getroot()) if tree.getroot().tag == "testsuites" else None
+        suite_total = 0.0
         for suite in tree.iter("testsuite"):
             # A parent suite's time already holds its nested suites'.
             if suite.find("testsuite") is None:
-                if suite.get("time") is None:
-                    timed = False
-                suite_secs += seconds(suite.get("time"))
+                own = recorded_time(suite)
+                if own is None:
+                    suite_total = None
+                elif suite_total is not None:
+                    suite_total += own
+        if not file_secs:
+            file_secs = suite_total
+        if file_secs is None:
+            timed = False
+        else:
+            suite_secs += file_secs
+        for suite in tree.iter("testsuite"):
             # go-junit-report leaves a panic's stack, and all output of a run
             # without -v, in the package's output rather than the test's.
             suite_output = "\n".join((suite.findtext("system-out") or "").splitlines()[-OUTPUT_LINES:])
