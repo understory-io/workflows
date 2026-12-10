@@ -180,6 +180,7 @@ dash0/
 
 - **Purpose**: Pull translations from Crowdin and open a PR
 - **Trigger**: `workflow_call`
+- **Inputs**: `base` (main), `config` (`crowdin.yml`), `head-branch` (default `l10n_<base>`), `crowdin-download-flags`, `build-command`, `node-version`, `extra-git-add-paths`, `timeout_minutes` (5). A repo with several Crowdin projects calls it once per config, each with its own `head-branch`, so the PRs stay apart.
 
 #### 9b. tests-passed (`tests-passed.yml`)
 

@@ -9,9 +9,17 @@ on:
         required: false
         default: 5
       base:
-        description: 'Branch the translations PR targets, and the branch it is cut from. The head branch is named l10n_<base>.'
+        description: 'Branch the translations PR targets, and the branch it is cut from. The head branch is named l10n_<base> unless head-branch is set.'
         type: string
         default: 'main'
+      config:
+        description: 'Crowdin config file, relative to the repository root. Lets one repo sync several Crowdin projects, one config each.'
+        type: string
+        default: 'crowdin.yml'
+      head-branch:
+        description: 'Head branch of the translations PR. Defaults to l10n_<base>; give each config its own when a repo syncs several, so their PRs stay apart.'
+        type: string
+        default: ''
       crowdin-download-flags:
         description: 'Additional flags for crowdin download command (e.g., --branch main)'
         type: string
@@ -61,19 +69,22 @@ jobs:
         run: npm install -g @crowdin/cli
 
       - name: Download translations from Crowdin
-        run: crowdin download ${{ inputs.crowdin-download-flags }}
+        run: crowdin download --config "$CONFIG" ${{ inputs.crowdin-download-flags }}
         env:
+          CONFIG: ${{ inputs.config }}
           CROWDIN_PROJECT_ID: ${{ secrets.crowdin-project-id }}
           CROWDIN_PERSONAL_TOKEN: ${{ secrets.crowdin-token }}
           CROWDIN_API_TOKEN: ${{ secrets.crowdin-token }}
 
       - name: Flatten translation files
+        env:
+          CONFIG: ${{ inputs.config }}
         run: |
           # Get source files to exclude
-          sources=$(grep 'source:' crowdin.yml | sed 's/.*source: *//; s|^/||')
+          sources=$(grep 'source:' "$CONFIG" | sed 's/.*source: *//; s|^/||')
 
-          # Expand translation patterns from crowdin.yml, exclude source files, flatten
-          grep 'translation:' crowdin.yml | sed 's/.*translation: *//; s/%[^%]*%/*/g; s|^/||' | \
+          # Expand translation patterns from the config, exclude source files, flatten
+          grep 'translation:' "$CONFIG" | sed 's/.*translation: *//; s/%[^%]*%/*/g; s|^/||' | \
             while read -r pattern; do
               for f in $pattern; do [ -f "$f" ] && echo "$f"; done
             done | \
@@ -116,6 +127,8 @@ jobs:
         id: commit
         env:
           BASE: ${{ inputs.base }}
+          CONFIG: ${{ inputs.config }}
+          HEAD_BRANCH: ${{ inputs.head-branch }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
@@ -123,11 +136,12 @@ jobs:
 
           # resolves to l10n_main when base is main, so the nine repos already
           # on that head branch keep it and their open PRs stay attached
-          head="l10n_$BASE"
+          head="${HEAD_BRANCH:-l10n_$BASE}"
+          echo "head=$head" >> $GITHUB_OUTPUT
           git switch -C "$head"
 
-          # Derive git-add paths from crowdin.yml translation patterns
-          add_paths=$(grep 'translation:' crowdin.yml | sed 's/.*translation: *//; s|^/||; s|%[^%]*%.*||; s|/$||' | sort -u | sed 's|$|/|' | tr '\n' ' ')
+          # Derive git-add paths from the config's translation patterns
+          add_paths=$(grep 'translation:' "$CONFIG" | sed 's/.*translation: *//; s|^/||; s|%[^%]*%.*||; s|/$||' | sort -u | sed 's|$|/|' | tr '\n' ' ')
           git add $add_paths ${{ inputs.extra-git-add-paths }}
 
           if git diff --staged --quiet; then
@@ -144,11 +158,12 @@ jobs:
         run: |
           gh pr create \
             --base "$BASE" \
-            --head "l10n_$BASE" \
+            --head "$HEAD" \
             --title "New Crowdin translations" \
             --body "Automated translations sync from Crowdin" \
           || echo "PR already exists"
-          gh pr merge "l10n_$BASE" --auto --squash
+          gh pr merge "$HEAD" --auto --squash
         env:
           BASE: ${{ inputs.base }}
+          HEAD: ${{ steps.commit.outputs.head }}
           GITHUB_TOKEN: ${{ secrets.pr-token }}
