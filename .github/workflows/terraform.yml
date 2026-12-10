@@ -1,11 +1,5 @@
 name: "Terraform"
 
-# Plan on pull requests and comment the result; apply on push.
-#
-# The caller's `on.push.branches` is what decides where apply runs — this
-# workflow applies on any push it receives, so list exactly the deploy
-# branches there.
-
 on:
   workflow_call:
     inputs:
@@ -39,7 +33,7 @@ on:
         required: false
         default: false
       tf_log:
-        description: "TF_LOG level for the apply step. Empty leaves it unset."
+        description: "Unused during the temporary HCP Terraform apply pause; retained for existing callers."
         type: string
         required: false
         default: ""
@@ -51,11 +45,6 @@ on:
         description: "Deploy key for private Terraform modules. Required when `private_modules` is true."
         required: false
 
-# A newer commit on a pull request supersedes this run, so cancel it instead of
-# finishing work nobody will look at. Every other event gets a group of its own
-# (the run id), so pushes to main and their deploys never cancel or queue behind
-# each other. The inputs keep separate calls from one caller run apart, and the
-# prefix keeps the group from matching a caller's own, which would deadlock.
 concurrency:
   group: terraform-${{ github.workflow }}-${{ inputs.working_directory }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -63,6 +52,8 @@ concurrency:
 jobs:
   terraform:
     name: "Terraform"
+    # Keep CI from using HCP Terraform to deploy until the breach response lifts the apply pause.
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -259,10 +250,3 @@ jobs:
       - name: Terraform Plan Status
         if: steps.plan.outcome == 'failure'
         run: exit 1
-
-      - name: Terraform Apply
-        if: github.event_name == 'push'
-        working-directory: ${{ inputs.working_directory }}
-        env:
-          TF_LOG: ${{ inputs.tf_log }}
-        run: terraform apply -auto-approve -input=false
