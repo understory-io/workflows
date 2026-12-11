@@ -62,6 +62,11 @@ steps:
 - **`build-netcore-library`** - Build .NET Core libraries
 - **`build-deploy-netcore-library`** - Build and deploy .NET libraries
 
+#### Rust
+
+- **`rust-ci`** - fmt, clippy and your test command in one job on one build, with the cargo and mise caches saved from main
+- **`rust-image`** - Compile release binaries per architecture on native runners, copy them into a prebuilt Dockerfile, push to GHCR and join one multi-arch tag (usage at the top of [the file](.github/workflows/rust-image.yml))
+
 #### Infrastructure
 
 - **`terraform`** - Plan on PRs with the result commented back, apply on push. With `semgrep: true` it also lints the PR diff against the shared rules in [`semgrep/terraform.yml`](semgrep/terraform.yml) plus the calling repo's `.semgrep.yml`, if any.
