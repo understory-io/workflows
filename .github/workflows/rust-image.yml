@@ -1,0 +1,235 @@
+name: "Rust image"
+
+# Builds a Rust service's images on GHCR: one leg per architecture on its own
+# native runner (no QEMU), each compiling the release binaries with the cargo
+# cache and copying them into a Dockerfile that only COPYs them in. Every image
+# is checked for its architecture, started once, and pushed as
+# `<branch>-<short sha>-<arch>`; `manifest` then joins the legs under
+# `<branch>-<short sha>` and `<branch>`, and checks the platforms it got.
+#
+#     jobs:
+#       image:
+#         if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
+#         uses: understory-io/workflows/.github/workflows/rust-image.yml@main
+#         permissions:
+#           contents: read
+#           packages: write
+#         secrets:
+#           ssh-private-key: ${{ secrets.HB_GITHUB_SSH_KEY }}
+#         with:
+#           binaries: my-service
+#           images: my-service
+#
+# Compiling on the runner rather than in Docker keeps the cargo cache, which
+# falls back to main's last dependencies, where a cargo-chef layer misses
+# whenever the crate graph changes. The image also ships the binary from the
+# toolchain mise pins for the tests.
+
+on:
+  workflow_call:
+    inputs:
+      timeout_minutes:
+        description: "Max minutes before each job is cancelled (override the measured default)"
+        type: number
+        required: false
+        default: 60
+      binaries:
+        description: >-
+          Cargo binaries to build, separated by spaces. Each lands in the
+          build context as `<name>`, so the Dockerfile does `COPY <name> ...`.
+        type: string
+        required: true
+      images:
+        description: >-
+          Images to push, separated by spaces, as ghcr.io/<owner>/<name>. Each
+          is built from the Dockerfile stage of the same name.
+        type: string
+        required: true
+      dockerfile:
+        description: >-
+          Dockerfile that copies the prebuilt binaries in. Its build context is
+          the directory holding only them, so it can't COPY from the repository.
+        type: string
+        required: false
+        default: Dockerfile.prebuilt
+      arches:
+        description: >-
+          Architectures as a JSON list, from `amd64` and `arm64`. Each one is a
+          leg on its own runner and a platform of the joined tag.
+        type: string
+        required: false
+        default: '["amd64"]'
+      amd64-runs-on:
+        description: "Runner of the amd64 leg, as JSON."
+        type: string
+        required: false
+        default: '{"group":"rust","labels":["linux-8x-amd64-001"]}'
+      arm64-runs-on:
+        description: "Runner of the arm64 leg, as JSON."
+        type: string
+        required: false
+        default: '{"group":"Default","labels":["linux-8x-arm64-001"]}'
+      mise-install-args:
+        description: "Tools mise installs for the build (`mise install <args>`)."
+        type: string
+        required: false
+        default: rust
+      smoke-args:
+        description: >-
+          Arguments every image is run with before it is pushed; a non-zero
+          exit fails the leg. It catches a binary that won't start in the
+          runtime image. Empty skips it.
+        type: string
+        required: false
+        default: --help
+    secrets:
+      ssh-private-key:
+        description: >-
+          Deploy key for private git dependencies. With it, every
+          https://github.com URL is fetched over SSH.
+        required: false
+    outputs:
+      image-tag:
+        description: "The immutable tag of every image, `<branch>-<short sha>`."
+        value: ${{ jobs.manifest.outputs.image-tag }}
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    name: build (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(inputs.arches) }}
+    runs-on: ${{ fromJSON(matrix.arch == 'arm64' && inputs.arm64-runs-on || inputs.amd64-runs-on) }}
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    env:
+      CARGO_TERM_COLOR: always
+      IMAGE_ARCH: ${{ matrix.arch }}
+      BINARIES: ${{ inputs.binaries }}
+      IMAGES: ${{ inputs.images }}
+      DOCKERFILE: ${{ inputs.dockerfile }}
+      SMOKE_ARGS: ${{ inputs.smoke-args }}
+      REGISTRY: ghcr.io/${{ github.repository_owner }}
+      # `secrets` can't be read in a step's `if`.
+      HAS_SSH_KEY: ${{ secrets.ssh-private-key != '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: webfactory/ssh-agent@e83874834305fe9a4a2997156cb26c5de65a8555 # v0.10.0
+        if: ${{ env.HAS_SSH_KEY == 'true' }}
+        with:
+          ssh-private-key: ${{ secrets.ssh-private-key }}
+      - name: Fetch GitHub over SSH
+        if: ${{ env.HAS_SSH_KEY == 'true' }}
+        run: |
+          git config --global url."ssh://git@github.com".insteadOf https://github.com
+          echo "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> "$GITHUB_ENV"
+
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+        with:
+          github_token: ${{ github.token }}
+          install_args: ${{ inputs.mise-install-args }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-${{ matrix.arch }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build the release binaries
+        run: |
+          set -euo pipefail
+          bins=()
+          for bin in $BINARIES; do bins+=(--bin "$bin"); done
+          cargo build --release --locked "${bins[@]}"
+          mkdir -p .ci-dist
+          for bin in $BINARIES; do cp "target/release/$bin" .ci-dist/; done
+
+      - name: Tag
+        run: |
+          branch=${GITHUB_REF#refs/heads/}
+          echo "SHORT_SHA=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          echo "BRANCH=${branch//[^a-zA-Z0-9]/-}" >> "$GITHUB_ENV"
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      # Plain `docker build` on the runner's daemon: nothing compiles in the
+      # image, so a buildx builder, SSH forwarding and a layer cache buy nothing.
+      - name: Build the images
+        run: |
+          set -euo pipefail
+          for image in $IMAGES; do
+            DOCKER_BUILDKIT=1 docker build -f "$DOCKERFILE" --target "$image" \
+              --tag "$REGISTRY/${image}:${BRANCH}-${SHORT_SHA}-${IMAGE_ARCH}" .ci-dist
+          done
+      - name: The images start on this architecture
+        run: |
+          set -euo pipefail
+          for image in $IMAGES; do
+            ref="$REGISTRY/${image}:${BRANCH}-${SHORT_SHA}-${IMAGE_ARCH}"
+            arch=$(docker image inspect --format '{{.Architecture}}' "$ref")
+            if [ "$arch" != "$IMAGE_ARCH" ]; then
+              echo "::error::$ref is $arch, not $IMAGE_ARCH"
+              exit 1
+            fi
+            if [ -n "$SMOKE_ARGS" ]; then
+              # Word splitting is the point: the input is an argument list.
+              # shellcheck disable=SC2086
+              docker run --rm "$ref" $SMOKE_ARGS > /dev/null
+            fi
+          done
+      - name: Push the images
+        run: |
+          set -euo pipefail
+          for image in $IMAGES; do
+            docker push "$REGISTRY/${image}:${BRANCH}-${SHORT_SHA}-${IMAGE_ARCH}"
+          done
+
+  manifest:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      image-tag: ${{ steps.tag.outputs.image-tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: One tag for every built architecture
+        id: tag
+        env:
+          ARCHES: ${{ join(fromJSON(inputs.arches), ' ') }}
+          IMAGES: ${{ inputs.images }}
+          REGISTRY: ghcr.io/${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          short=$(git rev-parse --short HEAD)
+          branch=${GITHUB_REF#refs/heads/}
+          branch=${branch//[^a-zA-Z0-9]/-}
+          # Sorted, as `unique` sorts what the index reports.
+          # shellcheck disable=SC2086
+          want=$(printf 'linux/%s\n' $ARCHES | sort -u | paste -sd, -)
+          for image in $IMAGES; do
+            repo="$REGISTRY/${image}"
+            ref="${repo}:${branch}-${short}"
+            sources=()
+            for arch in $ARCHES; do sources+=("${ref}-${arch}"); done
+            docker buildx imagetools create --tag "$ref" --tag "${repo}:${branch}" "${sources[@]}"
+            platforms=$(docker buildx imagetools inspect "$ref" --raw \
+              | jq -r '[.manifests[].platform | select(.os != "unknown") | "\(.os)/\(.architecture)"] | unique | join(",")')
+            echo "$ref: $platforms"
+            if [ "$platforms" != "$want" ]; then
+              echo "::error::$ref has $platforms, not $want"
+              exit 1
+            fi
+            echo "### \`$ref\` and \`${repo}:${branch}\` → $want" >> "$GITHUB_STEP_SUMMARY"
+          done
+          echo "image-tag=${branch}-${short}" >> "$GITHUB_OUTPUT"

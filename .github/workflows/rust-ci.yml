@@ -1,0 +1,175 @@
+name: "Rust CI"
+
+# One job per push for a Rust workspace: fmt, clippy, then the caller's tests,
+# all on one build. Separate jobs would each compile the workspace again on
+# their own 8-core runner, which is most of what a Rust CI run costs.
+#
+#     jobs:
+#       ci:
+#         uses: understory-io/workflows/.github/workflows/rust-ci.yml@main
+#         secrets:
+#           ssh-private-key: ${{ secrets.HB_GITHUB_SSH_KEY }}
+#         with:
+#           test-command: cargo test --workspace
+#
+# The cargo cache (Swatinem/rust-cache) and mise's tool cache are saved from
+# main only: branches restore main's dependencies, and the repository's cache
+# doesn't fill with one copy per branch.
+
+on:
+  workflow_call:
+    inputs:
+      timeout_minutes:
+        description: "Max minutes before the job is cancelled (override the measured default)"
+        type: number
+        required: false
+        default: 60
+      runs-on:
+        description: >-
+          Runner as JSON: a label string, or a `{"group": ..., "labels": [...]}`
+          object. The default is the `rust` group's 8-core runner.
+        type: string
+        required: false
+        default: '{"group":"rust","labels":["linux-8x-amd64-001"]}'
+      env:
+        description: >-
+          Environment for every step after checkout, KEY=VALUE per line (e.g.
+          ports the tests bind). A caller's own `env:` does not reach a
+          reusable workflow.
+        type: string
+        required: false
+        default: ""
+      clippy-args:
+        description: "Arguments after `cargo clippy`."
+        type: string
+        required: false
+        default: --workspace --all-targets -- -D warnings
+      test-command:
+        description: "The tests, e.g. `cargo test --workspace` or a mise task."
+        type: string
+        required: true
+      test-cleanup-command:
+        description: >-
+          Runs after the tests even when they fail, e.g. `docker compose down
+          -v` for the services they started. Empty skips it.
+        type: string
+        required: false
+        default: ""
+      tool-key-command:
+        description: >-
+          With `tool-build-command`: prints the cache key of an extra tool the
+          post-test command needs, e.g. the HEAD sha of the repository it is
+          built from. The tool is rebuilt only when the key changes.
+        type: string
+        required: false
+        default: ""
+      tool-build-command:
+        description: >-
+          On a cache miss, builds the extra tool into `tool-path`, with the
+          key in `$TOOL_KEY`. The cache is saved from main only. Empty skips
+          the tool.
+        type: string
+        required: false
+        default: ""
+      tool-path:
+        description: "Directory the extra tool is cached in and that is put on PATH."
+        type: string
+        required: false
+        default: ~/.cache/ci-tool-bin
+      post-test-command:
+        description: >-
+          Runs after the tests passed, on the same build, e.g. end-to-end
+          scripts that use `target/debug/<bin>`. Empty skips it.
+        type: string
+        required: false
+        default: ""
+    secrets:
+      ssh-private-key:
+        description: >-
+          Deploy key for private git dependencies. With it, every
+          https://github.com URL is fetched over SSH.
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    env:
+      CARGO_TERM_COLOR: always
+      # Keeps failure locations without linking full debug symbols into test binaries.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      # `secrets` can't be read in a step's `if`.
+      HAS_SSH_KEY: ${{ secrets.ssh-private-key != '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set the caller's environment
+        if: ${{ inputs.env != '' }}
+        env:
+          CALLER_ENV: ${{ inputs.env }}
+        run: printf '%s\n' "$CALLER_ENV" | sed '/^[[:space:]]*$/d' >> "$GITHUB_ENV"
+
+      - uses: webfactory/ssh-agent@e83874834305fe9a4a2997156cb26c5de65a8555 # v0.10.0
+        if: ${{ env.HAS_SSH_KEY == 'true' }}
+        with:
+          ssh-private-key: ${{ secrets.ssh-private-key }}
+      - name: Fetch GitHub over SSH
+        if: ${{ env.HAS_SSH_KEY == 'true' }}
+        run: |
+          git config --global url."ssh://git@github.com".insteadOf https://github.com
+          echo "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> "$GITHUB_ENV"
+
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+        with:
+          github_token: ${{ github.token }}
+      # mise's `components = "..."` doesn't run `rustup component add`.
+      - run: rustup component add rustfmt clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy ${{ inputs.clippy-args }}
+
+      - name: Tests
+        run: ${{ inputs.test-command }}
+      - name: Clean up after the tests
+        if: ${{ always() && inputs.test-cleanup-command != '' }}
+        run: ${{ inputs.test-cleanup-command }}
+
+      - name: Resolve the extra tool's cache key
+        id: tool
+        if: ${{ inputs.tool-build-command != '' }}
+        run: |
+          set -euo pipefail
+          key=$(${{ inputs.tool-key-command }})
+          test -n "$key"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: tool-cache
+        if: ${{ inputs.tool-build-command != '' }}
+        with:
+          path: ${{ inputs.tool-path }}
+          key: ci-tool-${{ steps.tool.outputs.key }}
+      - name: Build the extra tool
+        if: ${{ inputs.tool-build-command != '' && steps.tool-cache.outputs.cache-hit != 'true' }}
+        env:
+          TOOL_KEY: ${{ steps.tool.outputs.key }}
+        run: ${{ inputs.tool-build-command }}
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: ${{ inputs.tool-build-command != '' && github.ref == 'refs/heads/main' && steps.tool-cache.outputs.cache-hit != 'true' }}
+        with:
+          path: ${{ inputs.tool-path }}
+          key: ci-tool-${{ steps.tool.outputs.key }}
+      - name: Put the extra tool on PATH
+        if: ${{ inputs.tool-build-command != '' }}
+        env:
+          TOOL_PATH: ${{ inputs.tool-path }}
+        run: echo "${TOOL_PATH/#\~/$HOME}" >> "$GITHUB_PATH"
+
+      - name: After the tests
+        if: ${{ inputs.post-test-command != '' }}
+        run: ${{ inputs.post-test-command }}

@@ -166,6 +166,23 @@ dash0/
 - **Trigger**: `workflow_call`
 - **What it does**: checkout → Setup Go (`go-version-file: go.mod`, ahead of mise so mise's `go:`-backend tool resolution never runs against the runner's older baked-in Go) → private Go module config → Mise install → Go cache restore → `go mod download && go mod tidy` → LocalStack cache/load (optional) → `mise run test` (output teed into the `test-report` action, title `Go tests`, artifact `go-test-results`) → `mise run build` → Go cache save (main only)
 
+#### 7b. rust-ci (`rust-ci.yml`)
+
+- **Purpose**: one CI job per push for a Rust workspace, so the workspace compiles once and every check reuses the build (separate 8-core jobs each compiled it again)
+- **Trigger**: `workflow_call`
+- **What it does**: checkout → caller `env` lines into `$GITHUB_ENV` → optional `ssh-private-key` (ssh-agent, `insteadOf` ssh, `CARGO_NET_GIT_FETCH_WITH_CLI`) → mise (tool cache) → `rustup component add rustfmt clippy` → rust-cache (`save-if` main) → `cargo fmt --check` → `cargo clippy <clippy-args>` → `test-command` → `test-cleanup-command` (always) → optional extra tool (`tool-key-command` prints a key, `tool-build-command` fills `tool-path` on a miss with `$TOOL_KEY`, cached as `ci-tool-<key>` from main only, then on PATH) → `post-test-command`
+- **Inputs**: `test-command` (required), `runs-on` (JSON, default the `rust` group's `linux-8x-amd64-001`), `env`, `clippy-args`, `test-cleanup-command`, `tool-*`, `post-test-command`, `timeout_minutes` (60). Job env sets `CARGO_PROFILE_DEV_DEBUG=line-tables-only`
+- **Caller**: understory-io/shiitake (`ci.yml`). Concurrency stays in the caller's workflow
+- **Actions pinned by SHA** with the version in a comment, here and in rust-image
+
+#### 7c. rust-image (`rust-image.yml`)
+
+- **Purpose**: GHCR images for a Rust service, binaries compiled on the runner with the cargo cache and COPYed into `dockerfile` (default `Dockerfile.prebuilt`, build context `.ci-dist/` holding only the binaries)
+- **Trigger**: `workflow_call`; the calling job must grant `contents: read` and `packages: write`, and gates itself (e.g. main and tags only)
+- **Jobs**: `build (<arch>)` per entry of `arches` (JSON list, default `["amd64"]`) on `amd64-runs-on` / `arm64-runs-on`, rust-cache `shared-key: release-<arch>` saved from main; builds every `images` entry from the stage of the same name, checks its architecture, runs it with `smoke-args` (default `--help`), pushes `<branch>-<short sha>-<arch>`. `manifest` joins the legs as `<branch>-<short sha>` and `<branch>` and fails unless the index has exactly the `arches` platforms
+- **Output**: `image-tag` = `<branch>-<short sha>` (branch from `GITHUB_REF` minus `refs/heads/`, non-alphanumerics as `-`), what forest's `service-release.yml` takes as `image-tag`
+- **Not self-tested**: no fixture crate here; the first caller run on main exercises it
+
 ### Testing & Quality Workflows
 
 #### 8. poeditor-check (`poeditor-check.yml`)
