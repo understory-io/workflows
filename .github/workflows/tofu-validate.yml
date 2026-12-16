@@ -64,6 +64,11 @@ jobs:
         if: inputs.lint
         working-directory: ${{ inputs.working_directory }}
         run: mise run lint
+      - name: Check formatting
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          ENGINE: ${{ inputs.engine }}
+        run: '"$ENGINE" fmt -check -recursive'
       - name: Load private module deploy key
         if: inputs.private_modules
         uses: webfactory/ssh-agent@v0.10.0
@@ -75,12 +80,16 @@ jobs:
           git config --global url."ssh://git@github.com".insteadOf https://github.com
           # GitHub's published Ed25519 host key (GET https://api.github.com/meta).
           printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' >> ~/.ssh/known_hosts
-      - name: Format and validate without a backend
+      - name: Initialize without a backend
         working-directory: ${{ inputs.working_directory }}
-        shell: bash
         env:
           ENGINE: ${{ inputs.engine }}
-        run: |
-          "$ENGINE" fmt -check -recursive
-          "$ENGINE" init -backend=false -input=false -lockfile=readonly
-          "$ENGINE" validate -no-color
+        run: '"$ENGINE" init -backend=false -input=false -lockfile=readonly'
+      - name: Stop SSH agent before loading provider plugins
+        if: inputs.private_modules
+        run: ssh-agent -k >/dev/null
+      - name: Validate
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          ENGINE: ${{ inputs.engine }}
+        run: '"$ENGINE" validate -no-color'
