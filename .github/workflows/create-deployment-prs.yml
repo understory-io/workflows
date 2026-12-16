@@ -75,6 +75,7 @@ jobs:
           ref: ${{ steps.detect-target-branch.outputs.TARGET_BRANCH }}
           # At the action's default depth of 1 the ancestry merge below sees unrelated histories.
           fetch-depth: 0
+          persist-credentials: ${{ !inputs.merge_into_target }}
 
       - name: Build promotion candidate
         env:
@@ -89,14 +90,9 @@ jobs:
 
           # Keep the target's independent changes and its side of overlapping
           # hunks, not the entire target tree. Structural conflicts still fail.
-          base="$(git rev-parse HEAD)"
           git -c user.name='github-actions[bot]' \
               -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-              merge --no-ff --no-edit -X ours "$source_ref"
-          # Don't open a promotion for ancestry alone.
-          if git diff --quiet "$base" HEAD; then
-            git reset --hard "$base"
-          fi
+              merge --no-ff --no-commit -X ours "$source_ref"
 
       # Without this the merge base is the previous promotion, so last cycle's `prepare_command`
       # output conflicts add/add with this one's. `--strategy=ours` keeps the tree the source's.
@@ -125,14 +121,63 @@ jobs:
         if: inputs.prepare_command != ''
         run: ${{ inputs.prepare_command }}
 
+      - name: Publish target-based promotion
+        if: inputs.merge_into_target
+        env:
+          GH_TOKEN: ${{ secrets.token }}
+          GH_REPO: ${{ github.repository }}
+          SOURCE: ${{ steps.detect-target-branch.outputs.SOURCE_BRANCH }}
+          TARGET: ${{ steps.detect-target-branch.outputs.TARGET_BRANCH }}
+        run: |
+          release="release/auto-$TARGET"
+          ref="refs/heads/$release"
+          base="$(git rev-parse "refs/remotes/origin/$TARGET")"
+          old="$(git rev-parse --verify --quiet "refs/remotes/origin/$release" || true)"
+          pr="$(gh pr list --base "$TARGET" --head "$release" --json number --jq '.[0].number // empty')"
+
+          git add -A
+          tree="$(git write-tree)"
+          if [[ "$tree" == "$(git rev-parse "$base^{tree}")" ]]; then
+            if [[ -n "$pr" ]]; then gh pr close "$pr"; fi
+            if [[ -z "$old" ]]; then exit 0; fi
+            refspec=":$ref"
+          else
+            # One candidate per tree and pair of tips. Unlike the generic PR
+            # action's diff comparison, this refreshes even on a tree-identical
+            # target update so GitHub emits a new synchronize event.
+            source="$(git rev-parse "refs/remotes/origin/$SOURCE")"
+            parents=(-p "$base")
+            expected="$tree $base"
+            if [[ "$source" != "$base" ]]; then
+              parents+=(-p "$source")
+              expected+=" $source"
+            fi
+            if [[ -z "$old" || "$(git show -s --format='%T %P' "$old")" != "$expected" ]]; then
+              candidate="$(git -c user.name='github-actions[bot]' \
+                -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+                commit-tree "$tree" "${parents[@]}" -m "Release $SOURCE to $TARGET")"
+              refspec="$candidate:$ref"
+            else
+              refspec=""
+            fi
+          fi
+
+          # Use the release bot for both writes so GitHub emits normal PR events.
+          if [[ -n "$refspec" ]]; then
+            git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+              push --force-with-lease="$ref:$old" origin "$refspec"
+          fi
+          if [[ "$refspec" != ":$ref" && -z "$pr" ]]; then
+            gh pr create --base "$TARGET" --head "$release" \
+              --title "Release $SOURCE to $TARGET" \
+              --body "Automated PR for releasing changes from $SOURCE into $TARGET"
+          fi
+
       - name: Create Pull Request
-        id: create-pull-request
+        if: '!inputs.merge_into_target'
         uses: peter-evans/create-pull-request@v8
         with:
-          # Use the caller's release bot credential for both the push and PR.
-          # The default Actions token does not reliably trigger downstream PR runs.
           token: ${{ secrets.token }}
-          branch-token: ${{ secrets.token }}
           branch: release/auto-${{ steps.detect-target-branch.outputs.TARGET_BRANCH }}
           commit-message: |
             Merge ${{ steps.detect-target-branch.outputs.SOURCE_BRANCH }} into ${{ steps.detect-target-branch.outputs.TARGET_BRANCH }}
