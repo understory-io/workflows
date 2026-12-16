@@ -16,6 +16,10 @@ on:
         required: false
         default: ""
         description: "Mise task run after the reset and before the pull request, so whatever it writes is committed with the promotion (e.g. code generation)"
+      merge_into_target:
+        type: boolean
+        default: false
+        description: "Merge the source into the current target, keeping target-side edits in conflicting hunks. Unresolved structural conflicts stop the refresh. Cannot be combined with record_target_ancestry."
       record_target_ancestry:
         type: boolean
         required: false
@@ -39,27 +43,32 @@ jobs:
       - name: Detect target branch
         id: detect-target-branch
         run: |
-          IFS=',' read -r -a pairs <<< '${{ inputs.promotionPairs}}'
-
-          target_branch="unknown"
-
-          # expand the configuration variable. It contains comma separated key-value pairs
-          # for <origin_branch>=<target_branch> mappings.
-          for pair in "${pairs[@]}"; do
-              key="${pair%%=*}"
-              value="${pair##*=}"
-              if [[ '${{ github.ref_name }}' == "$key" ]]; then
-                  target_branch="$value"
-                  break
-              fi
-          done
-
-          if [[ "$target_branch" == "unknown" ]]; then
-              echo "Target branch is unknown. Check the branch configuration."
-              exit 1
+          if [[ "$MERGE_INTO_TARGET" == true && "$RECORD_TARGET_ANCESTRY" == true ]]; then
+            echo "::error::Select only one target ancestry strategy"
+            exit 1
           fi
-
-          echo "TARGET_BRANCH=$target_branch" >> $GITHUB_OUTPUT
+          IFS=',' read -r -a pairs <<< "$PROMOTION_PAIRS"
+          # Prefer a source match for repositories with a promotion chain.
+          for side in source target; do
+            for pair in "${pairs[@]}"; do
+              source="${pair%%=*}"
+              target="${pair#*=}"
+              if [[ ( "$side" == source && "$EVENT_BRANCH" == "$source" ) ||
+                    ( "$side" == target && "$MERGE_INTO_TARGET" == true && "$EVENT_BRANCH" == "$target" ) ]]; then
+                git check-ref-format "refs/heads/$source"
+                git check-ref-format "refs/heads/$target"
+                printf 'SOURCE_BRANCH=%s\nTARGET_BRANCH=%s\n' "$source" "$target" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            done
+          done
+          echo "::error::No promotion pair for this branch"
+          exit 1
+        env:
+          PROMOTION_PAIRS: ${{ inputs.promotionPairs }}
+          EVENT_BRANCH: ${{ github.ref_name }}
+          MERGE_INTO_TARGET: ${{ inputs.merge_into_target }}
+          RECORD_TARGET_ANCESTRY: ${{ inputs.record_target_ancestry }}
 
       - uses: actions/checkout@v6
         with:
@@ -67,17 +76,34 @@ jobs:
           # At the action's default depth of 1 the ancestry merge below sees unrelated histories.
           fetch-depth: 0
 
-      - name: Reset ${{ steps.detect-target-branch.outputs.TARGET_BRANCH }} promotion branch
+      - name: Build promotion candidate
+        env:
+          SOURCE_BRANCH: ${{ steps.detect-target-branch.outputs.SOURCE_BRANCH }}
+          MERGE_INTO_TARGET: ${{ inputs.merge_into_target }}
         run: |
-          git fetch origin ${{ github.ref_name }}:${{ github.ref_name }}
-          git reset --hard ${{ github.ref_name }}
+          source_ref="refs/remotes/origin/$SOURCE_BRANCH"
+          if [[ "$MERGE_INTO_TARGET" != true ]]; then
+            git reset --hard "$source_ref"
+            exit 0
+          fi
+
+          # Keep the target's independent changes and its side of overlapping
+          # hunks, not the entire target tree. Structural conflicts still fail.
+          base="$(git rev-parse HEAD)"
+          git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              merge --no-ff --no-edit -X ours "$source_ref"
+          # Don't open a promotion for ancestry alone.
+          if git diff --quiet "$base" HEAD; then
+            git reset --hard "$base"
+          fi
 
       # Without this the merge base is the previous promotion, so last cycle's `prepare_command`
       # output conflicts add/add with this one's. `--strategy=ours` keeps the tree the source's.
       - name: Record ${{ steps.detect-target-branch.outputs.TARGET_BRANCH }} as an ancestor
         if: inputs.record_target_ancestry
         env:
-          SOURCE_BRANCH: ${{ github.ref_name }}
+          SOURCE_BRANCH: ${{ steps.detect-target-branch.outputs.SOURCE_BRANCH }}
           TARGET_BRANCH: ${{ steps.detect-target-branch.outputs.TARGET_BRANCH }}
         run: |
           set -euo pipefail
@@ -103,12 +129,15 @@ jobs:
         id: create-pull-request
         uses: peter-evans/create-pull-request@v8
         with:
+          # Use the caller's release bot credential for both the push and PR.
+          # The default Actions token does not reliably trigger downstream PR runs.
           token: ${{ secrets.token }}
+          branch-token: ${{ secrets.token }}
           branch: release/auto-${{ steps.detect-target-branch.outputs.TARGET_BRANCH }}
           commit-message: |
-            Merge ${{ github.ref_name }} into ${{ steps.detect-target-branch.outputs.TARGET_BRANCH }}
-          title: "Release ${{ github.ref_name }} to ${{ steps.detect-target-branch.outputs.TARGET_BRANCH }}"
+            Merge ${{ steps.detect-target-branch.outputs.SOURCE_BRANCH }} into ${{ steps.detect-target-branch.outputs.TARGET_BRANCH }}
+          title: "Release ${{ steps.detect-target-branch.outputs.SOURCE_BRANCH }} to ${{ steps.detect-target-branch.outputs.TARGET_BRANCH }}"
           body: |
-            Automated PR for releasing changes from ${{ github.ref_name }} into ${{ steps.detect-target-branch.outputs.TARGET_BRANCH }}
+            Automated PR for releasing changes from ${{ steps.detect-target-branch.outputs.SOURCE_BRANCH }} into ${{ steps.detect-target-branch.outputs.TARGET_BRANCH }}
           maintainer-can-modify: false
           delete-branch: true
