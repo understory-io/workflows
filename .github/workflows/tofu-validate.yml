@@ -1,0 +1,86 @@
+name: Terraform validation
+
+on:
+  workflow_call:
+    inputs:
+      engine:
+        description: CLI to run (tofu or terraform).
+        type: string
+        default: tofu
+      version:
+        description: Version of the selected CLI, matching the caller's root and lockfile.
+        type: string
+        default: '1.13.11'
+      working_directory:
+        description: Directory containing the root module.
+        type: string
+        default: '.'
+      private_modules:
+        description: Use a read-only deploy key to fetch private Git modules.
+        type: boolean
+        default: false
+      lint:
+        description: Run the caller's mise lint task with full Git history.
+        type: boolean
+        default: false
+    secrets:
+      github_ssh_key:
+        description: Read-only module deploy key, required when private_modules is true.
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: ${{ inputs.lint && 'Format, lint and validate' || 'Format and validate' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check CLI selection
+        env:
+          ENGINE: ${{ inputs.engine }}
+        run: |
+          case "$ENGINE" in
+            tofu|terraform) ;;
+            *) echo '::error::engine must be tofu or terraform'; exit 1 ;;
+          esac
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ inputs.lint && '0' || '1' }}
+      - uses: opentofu/setup-opentofu@v2
+        if: inputs.engine == 'tofu'
+        with:
+          tofu_version: ${{ inputs.version }}
+          tofu_wrapper: false
+      - uses: hashicorp/setup-terraform@v4
+        if: inputs.engine == 'terraform'
+        with:
+          terraform_version: ${{ inputs.version }}
+          terraform_wrapper: false
+      - uses: jdx/mise-action@v3
+        if: inputs.lint
+      - name: Lint
+        if: inputs.lint
+        working-directory: ${{ inputs.working_directory }}
+        run: mise run lint
+      - name: Load private module deploy key
+        if: inputs.private_modules
+        uses: webfactory/ssh-agent@v0.10.0
+        with:
+          ssh-private-key: ${{ secrets.github_ssh_key }}
+      - name: Fetch private Git modules over SSH
+        if: inputs.private_modules
+        run: |
+          git config --global url."ssh://git@github.com".insteadOf https://github.com
+          # GitHub's published Ed25519 host key (GET https://api.github.com/meta).
+          printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' >> ~/.ssh/known_hosts
+      - name: Format and validate without a backend
+        working-directory: ${{ inputs.working_directory }}
+        shell: bash
+        env:
+          ENGINE: ${{ inputs.engine }}
+        run: |
+          "$ENGINE" fmt -check -recursive
+          "$ENGINE" init -backend=false -input=false -lockfile=readonly
+          "$ENGINE" validate -no-color
