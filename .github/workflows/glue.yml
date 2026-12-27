@@ -143,14 +143,16 @@ jobs:
       # rebuild every git dependency from source. npm ci --dry-run still refuses a
       # lockfile that disagrees with package.json first, and --no-save keeps the
       # lockfile exactly as committed.
+      # The key's -v2 skips entries saved before the hidden lockfile was removed: those
+      # hold the previous dependencies under the new lockfile's hash.
       - name: Restore project dependencies
         id: restore-project-deps
         uses: actions/cache/restore@v5
         with:
           path: './checkout${{ inputs.api_dir }}/node_modules'
-          key: project-deps-${{ runner.os }}-${{ runner.arch }}-node22-${{ hashFiles(format('checkout{0}/package-lock.json', inputs.api_dir)) }}
+          key: project-deps-v2-${{ runner.os }}-${{ runner.arch }}-node22-${{ hashFiles(format('checkout{0}/package-lock.json', inputs.api_dir)) }}
           restore-keys: |
-            project-deps-${{ runner.os }}-${{ runner.arch }}-node22-
+            project-deps-v2-${{ runner.os }}-${{ runner.arch }}-node22-
 
       - name: Install project dependencies
         if: steps.restore-project-deps.outputs.cache-hit != 'true'
@@ -158,6 +160,9 @@ jobs:
           cd ./checkout${{ inputs.api_dir }}
           if [ -n "${{ steps.restore-project-deps.outputs.cache-matched-key }}" ]; then
             npm ci --dry-run --ignore-scripts --no-audit --no-fund > /dev/null
+            # The dry run writes the new lockfile's tree into this file without
+            # installing it, and npm install trusts the file and changes nothing.
+            rm -f node_modules/.package-lock.json
             npm install --no-save --prefer-offline --no-audit --no-fund
           else
             npm ci --prefer-offline --no-audit --no-fund
